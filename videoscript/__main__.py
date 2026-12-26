@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+
+def self_test(report: Path) -> int:
+    """Prüft im fertigen Paket, ob Oberfläche und mitgelieferte Programme starten."""
+    from PySide6.QtWidgets import QApplication
+
+    from videoscript import engine, ui
+
+    lines, failed = [], False
+    try:
+        app = QApplication([])
+        ui.MainWindow()
+        app.processEvents()
+        lines.append("Oberfläche: OK")
+        for name, flag in (("yt-dlp", "--version"), ("ffmpeg", "-version"),
+                           ("ffprobe", "-version"), ("deno", "--version")):
+            path = engine.require_tool(name)
+            if Path(path).parent != engine.tools_dir():
+                raise RuntimeError(f"{name} ist nicht im Paket, gefunden: {path}")
+            output = engine.Runner().capture([path, flag])
+            lines.append(f"{name}: {output.splitlines()[0]}")
+    except Exception as error:  # noqa: BLE001 - alles gehört in den Bericht
+        lines.append(f"FEHLER: {type(error).__name__}: {error}")
+        failed = True
+    report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return int(failed)
+
+
+def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+        return self_test(Path(sys.argv[2]))
+
+    from PySide6.QtWidgets import QApplication
+
+    from videoscript.ui import MainWindow
+
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    window = MainWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

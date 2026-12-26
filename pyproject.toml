@@ -1,0 +1,5 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-m 'not youtube'"
+markers = ["youtube: lädt vom echten YouTube, braucht Internet"]
