@@ -55,3 +55,25 @@ jobs:
           path: dist/VideoScriptDownload-Setup.exe
           if-no-files-found: error
           compression-level: 0
+
+  release:
+    # Nur Releases haben einen festen Direktlink zur .exe; darauf zeigt die README.
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: VideoScriptDownload-Setup
+      - name: Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c "import videoscript; print(videoscript.__version__)")
+          gh release create "v$version-${{ github.run_number }}" VideoScriptDownload-Setup.exe \
+            --target "$GITHUB_SHA" --latest \
+            --title "Video Script Download $version (Build ${{ github.run_number }})" \
+            --notes "VideoScriptDownload-Setup.exe herunterladen und starten."

@@ -8,9 +8,10 @@ Windows-App: YouTube-Link einfügen, auswählen, herunterladen.
 
 ## Installieren
 
-1. Unter [Actions](../../actions/workflows/build.yml) den neuesten grünen Lauf öffnen.
-2. Unten bei **Artifacts** `VideoScriptDownload-Setup` laden, entpacken und starten.
-3. Falls Windows warnt (die App ist nicht signiert): **Weitere Informationen → Trotzdem ausführen**.
+### [⬇ Download für Windows (.exe)](https://github.com/Rambolatte/Video-script-download/releases/latest/download/VideoScriptDownload-Setup.exe)
+
+Datei herunterladen und starten. Falls Windows warnt (die App ist nicht signiert):
+**Weitere Informationen → Trotzdem ausführen**.
 
 Downloads gehen nicht mehr? In der App auf **yt-dlp aktualisieren** klicken.
 
