@@ -88,7 +88,9 @@ def test_everything_with_embedded_subtitles(served_info, tmp_path):
     assert text == "Schöne Grüße. Zweite Zeile.\n"
     streams = probe(tmp_path / f"{base}.mp4")
     assert [s["codec_name"] for s in streams] == ["h264", "aac", "mov_text", "mov_text"]
-    assert [s["tags"]["language"] for s in streams[2:]] == ["deu", "eng"]
+    # Je nach ffmpeg-Version "deu" oder "ger": beides steht in ISO 639-2 für Deutsch.
+    languages = [s["tags"]["language"] for s in streams[2:]]
+    assert languages in (["deu", "eng"], ["ger", "eng"])
     assert streams[0]["height"] == 240
     assert probe(tmp_path / f"{base}.mp3")[0]["codec_name"] == "mp3"
 
