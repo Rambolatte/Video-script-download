@@ -5,6 +5,7 @@ Set-Location (Split-Path $PSScriptRoot)
 if (-not (Test-Path tools\yt-dlp.exe)) { & packaging\fetch_tools.ps1 }
 
 python -m PyInstaller --noconfirm --clean --windowed --name VideoScriptDownload `
+    --add-data "$PWD\videoscript\assets;videoscript\assets" `
     --specpath build --paths . videoscript\__main__.py
 if ($LASTEXITCODE) { throw 'PyInstaller ist fehlgeschlagen.' }
 Copy-Item tools dist\VideoScriptDownload\tools -Recurse

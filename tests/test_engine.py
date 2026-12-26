@@ -171,3 +171,28 @@ def test_cancel_kills_process(tmp_path):
         runner.stream(["ffmpeg", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "sine",
                        "-t", "30", "-f", "null", "-"], tmp_path)
     assert time.monotonic() - started < 10
+
+
+def test_subfolder_only_when_something_was_saved(served_info, tmp_path):
+    result, _ = download(served_info, tmp_path, subfolder=True, tracks=[DE], transcript=True)
+    folder = tmp_path / "Test Größe Teil 1"
+    assert result.files == [folder / "Test Größe Teil 1.de.txt"]
+
+    served_info["title"] = "Anderes"
+    result, _ = download(served_info, tmp_path, subfolder=True, transcript=True,
+                         tracks=[SubtitleTrack("xx", "manual")])
+    assert result.problems and list(tmp_path.iterdir()) == [folder]
+
+
+def test_download_all_continues_after_failure(served_info, tmp_path):
+    info = engine.parse_info(served_info)
+    blocker = tmp_path / "datei"
+    blocker.write_text("")
+    steps = []
+    result = engine.download_all(
+        [(info, Options(blocker / "x", [DE], transcript=True)),
+         (info, Options(tmp_path, [DE], transcript=True))],
+        Runner(), lambda text, percent: steps.append(text))
+    assert len(result.files) == 1 and len(result.problems) == 1
+    assert result.problems[0].startswith(info.title)
+    assert steps[-1].startswith("Video 2 von 2 · ")

@@ -1,7 +1,9 @@
+import copy
 import time
 
 import pytest
 from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from videoscript import engine, ui
@@ -32,7 +34,7 @@ def wait(window):
 
 
 def test_invalid_link(window):
-    window.url.setText("https://example.com")
+    window.links.edits()[0].setText("https://example.com")
     window.analyze()
     assert "kein gültiger Link" in window.status.text()
     assert not window.download_button.isEnabled()
@@ -41,15 +43,15 @@ def test_invalid_link(window):
 def test_analyze_and_download(window, server, served_info, monkeypatch, tmp_path):
     monkeypatch.setattr(engine, "fetch_info", lambda url, runner: engine.parse_info(served_info))
     monkeypatch.setattr(ui, "_load_thumbnail", lambda url: b"")
-    window.url.setText("https://youtu.be/abcdefghijk")
+    window.links.edits()[0].setText("https://youtu.be/abcdefghijk")
     window.analyze()
     wait(window)
-    assert window.title.text().startswith("Test")
-    assert [t.code for t in window.options().tracks] == ["de"]
+    assert window.video_list.item(0).text().startswith("Test")
+    assert [t.code for t in window.options(window.videos[0]).tracks] == ["de"]
     window.filter.setText("franz")
     assert [i.text() for i in window._items() if not i.isHidden()] == [
         "Französisch – maschinell übersetzt (oft blockiert)"]
-    assert window.options().video_subtitles == engine.SUBS_EMBED
+    assert window.options(window.videos[0]).video_subtitles == engine.SUBS_EMBED
     window.download()
     assert window.cancel_button.isEnabled() and not window.download_button.isEnabled()
     wait(window)
@@ -58,7 +60,7 @@ def test_analyze_and_download(window, server, served_info, monkeypatch, tmp_path
 
 
 def test_nothing_selected(window, raw_info):
-    window.show_info(engine.parse_info(raw_info))
+    window.show_videos([ui.Video(engine.parse_info(raw_info))])
     for box in window._persisted().values():
         box.setChecked(False)
     window.download()
@@ -69,7 +71,7 @@ def test_failure_is_shown_and_unlocks(window, monkeypatch):
     def fail(url, runner):
         raise engine.EngineError("Das Video ist privat.")
     monkeypatch.setattr(engine, "fetch_info", fail)
-    window.url.setText("https://youtu.be/abcdefghijk")
+    window.links.edits()[0].setText("https://youtu.be/abcdefghijk")
     window.analyze()
     wait(window)
     assert window.messages == ["Das Video ist privat."]
@@ -78,8 +80,96 @@ def test_failure_is_shown_and_unlocks(window, monkeypatch):
 
 def test_video_without_subtitles_can_be_downloaded(window, raw_info):
     del raw_info["subtitles"], raw_info["automatic_captions"]
-    window.show_info(engine.parse_info(raw_info))
-    options = window.options()
+    window.show_videos([ui.Video(engine.parse_info(raw_info))])
+    options = window.options(window.videos[0])
     assert options.video and not options.transcript and not options.needs_subtitles
     assert options.problem() is None
     assert not window.transcript.isEnabled()
+
+
+LINKS = ["https://youtu.be/aaaaaaaaaaa", "https://youtu.be/bbbbbbbbbbb",
+         "https://youtu.be/ccccccccccc"]
+
+
+def test_plus_and_minus_manage_link_fields(window):
+    window.add_button.click()
+    window.add_button.click()
+    for edit, link in zip(window.links.edits(), LINKS):
+        edit.setText(link)
+    assert window.links.links() == LINKS
+    window.links._rows[1][2].click()
+    assert window.links.links() == [LINKS[0], LINKS[2]]
+    window.links.edits()[0].setText(" ".join(LINKS[:2]))
+    assert window.links.links() == LINKS
+
+
+def test_several_videos_with_folders(window, served_info, monkeypatch, tmp_path):
+    def fetch(url, runner):
+        if url.endswith("bbbbbbbbbbb"):
+            raise engine.EngineError("Das Video ist privat.")
+        raw = copy.deepcopy(served_info)
+        raw["title"] = url[-1].upper()
+        if raw["title"] == "C":
+            del raw["subtitles"], raw["automatic_captions"]
+        return engine.parse_info(raw)
+
+    monkeypatch.setattr(engine, "fetch_info", fetch)
+    monkeypatch.setattr(ui, "_load_thumbnail", lambda url: b"")
+    # Doppelte Links zählen nur einmal.
+    window.links.edits()[0].setText(" ".join([*LINKS, LINKS[0]]))
+    window.analyze()
+    wait(window)
+    assert [video.info.title for video in window.videos] == ["A", "C"]
+    assert "privat" in window.messages[-1]
+
+    window.subfolder.setChecked(True)
+    window.download()
+    wait(window)
+    target = tmp_path / "ziel"
+    assert sorted(str(p.relative_to(target).as_posix()) for p in target.rglob("*.*")) == [
+        "A/A.de.txt", "A/A.mp4", "C/C.mp4"]
+    assert "C: Dieses Video hat keine Untertitel." in window.messages[-1]
+
+
+def test_languages_belong_to_each_video(window, raw_info):
+    other = copy.deepcopy(raw_info)
+    other["title"] = "Zweites"
+    del other["subtitles"]
+    window.show_videos([ui.Video(engine.parse_info(raw_info)), ui.Video(engine.parse_info(other))])
+    assert [[t.code for t in v.selected] for v in window.videos] == [["de"], ["en-orig"]]
+
+    for item in window._items():
+        chosen = item.text().startswith("Französisch")
+        item.setCheckState(Qt.CheckState.Checked if chosen else Qt.CheckState.Unchecked)
+    assert [[t.code for t in v.selected] for v in window.videos] == [["fr"], ["en-orig"]]
+    window.apply_button.click()
+    assert [[t.code for t in v.selected] for v in window.videos] == [["fr"], ["fr"]]
+
+    window.video_list.setCurrentRow(1)
+    assert "Zweites" in window.language_hint.text()
+    window._items()[0].setCheckState(Qt.CheckState.Checked)
+    assert len(window.videos[1].selected) == 2 and len(window.videos[0].selected) == 1
+
+
+def test_missing_language_names_the_video(window, raw_info):
+    videos = [ui.Video(engine.parse_info(raw_info)), ui.Video(engine.parse_info(raw_info))]
+    window.show_videos(videos)
+    videos[1].selected = []
+    window.download()
+    assert window.task is None
+    assert window.video_list.currentRow() == 1 and "Sprache" in window.messages[-1]
+
+
+def test_checked_boxes_look_different(window, raw_info):
+    window.show_videos([ui.Video(engine.parse_info(raw_info))])
+    QApplication.processEvents()
+
+    def colors(checked):
+        window.srt.setChecked(checked)
+        image = window.srt.grab().toImage()
+        side = window.srt.height()
+        return {image.pixelColor(x, y).name() for x in range(side) for y in range(side)}
+
+    green = QColor("#2ea44f").name()
+    assert green in colors(True) and green not in colors(False)
+    assert "#ffffff" in colors(True), "Häkchen fehlt"

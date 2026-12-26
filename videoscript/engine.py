@@ -363,6 +363,7 @@ class Options:
     timestamps: bool = False
     srt: bool = False
     thumbnail: bool = False
+    subfolder: bool = False  # eigener Ordner mit dem Namen des Videos
 
     def problem(self) -> str | None:
         """Meldung, falls die Auswahl nicht ausführbar ist."""
@@ -620,7 +621,13 @@ class Downloader:
     # -- Ablegen
 
     def _target(self, suffix: str) -> Path:
-        return _unique(self.options.output_dir / safe_filename(self.info.title), suffix)
+        name = safe_filename(self.info.title)
+        folder = self.options.output_dir
+        if self.options.subfolder:
+            # Erst hier anlegen, damit nach einem Fehlschlag kein leerer Ordner bleibt.
+            folder /= name
+            folder.mkdir(exist_ok=True)
+        return _unique(folder / name, suffix)
 
     def _save(self, source: Path, suffix: str) -> None:
         target = self._target(suffix)
@@ -632,6 +639,29 @@ class Downloader:
         # BOM, damit auch ältere Windows-Programme Umlaute richtig anzeigen.
         target.write_text(text, encoding="utf-8-sig")
         self.result.files.append(target)
+
+
+def download_all(jobs: list[tuple[VideoInfo, Options]], runner: Runner,
+                 progress: Callable[[str, float | None], None] = lambda text, percent: None
+                 ) -> Result:
+    """Lädt mehrere Videos nacheinander; Fehler bei einem halten die übrigen nicht auf.
+
+    Bewusst nicht parallel: viele gleichzeitige Anfragen beantwortet YouTube mit Sperren.
+    """
+    total = Result()
+    for number, (info, options) in enumerate(jobs, 1):
+        prefix, title = "", ""
+        if len(jobs) > 1:
+            prefix, title = f"Video {number} von {len(jobs)} · ", f"{info.title}: "
+        downloader = Downloader(info, options, runner, lambda text, percent, prefix=prefix:
+                                progress(prefix + text, percent))
+        try:
+            downloader.run()
+        except EngineError as error:
+            downloader.result.problems.append(str(error))
+        total.files += downloader.result.files
+        total.problems += [title + problem for problem in downloader.result.problems]
+    return total
 
 
 def update_ytdlp(runner: Runner) -> str:

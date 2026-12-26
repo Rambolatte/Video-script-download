@@ -4,6 +4,8 @@ Windows-App: YouTube-Link einfügen, auswählen, herunterladen.
 
 - **Video** (MP4), auf Wunsch mit zuschaltbaren oder fest eingebrannten Untertiteln
 - **Transkript** (.txt), auch mit Zeitangaben
+- **Mehrere Videos** auf einmal: mit **+** weitere Links hinzufügen
+- **Eigener Ordner** je Video, wenn gewünscht
 - **Untertitel** (.srt), **Ton** (MP3/M4A) und **Vorschaubild**
 
 ## Installieren

@@ -6,6 +6,7 @@ from pathlib import Path
 
 def self_test(report: Path) -> int:
     """Prüft im fertigen Paket, ob Oberfläche und mitgelieferte Programme starten."""
+    from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QApplication
 
     from videoscript import engine, ui
@@ -15,6 +16,8 @@ def self_test(report: Path) -> int:
         app = QApplication([])
         ui.MainWindow()
         app.processEvents()
+        if QPixmap(str(ui.CHECK_ICON)).isNull():
+            raise RuntimeError(f"Häkchen-Bild fehlt im Paket: {ui.CHECK_ICON}")
         lines.append("Oberfläche: OK")
         for name, flag in (("yt-dlp", "--version"), ("ffmpeg", "-version"),
                            ("ffprobe", "-version"), ("deno", "--version")):
