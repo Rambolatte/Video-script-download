@@ -48,6 +48,10 @@ class EngineError(Exception):
     """Fehler mit einer Meldung, die so angezeigt werden kann."""
 
 
+class RateLimited(EngineError):
+    """YouTube antwortet mit HTTP 429."""
+
+
 class Cancelled(Exception):
     pass
 
@@ -127,7 +131,11 @@ class Runner:
         self.check()
         if process.returncode:
             errors = [line for line in output if line.startswith("ERROR:")]
-            raise EngineError(explain_error((errors or output or ["Unbekannter Fehler"])[-1]))
+            message = (errors or output or ["Unbekannter Fehler"])[-1]
+            # yt-dlp meldet 429 zunächst als Warnung und kann danach an etwas anderem scheitern.
+            limited = any("error 429" in line.lower() for line in output)
+            kind = RateLimited if limited else EngineError
+            raise kind(explain_error(message))
 
     def capture(self, command: list[str]) -> str:
         """Gibt stdout zurück, stderr landet im Protokoll."""
@@ -162,7 +170,7 @@ _ERRORS = [
     ("video unavailable", "Das Video ist nicht verfügbar."),
     ("premieres in", "Das Video wurde noch nicht veröffentlicht."),
     ("live event will begin", "Der Livestream hat noch nicht begonnen."),
-    ("429", "YouTube hat zu viele Anfragen gemeldet (Fehler 429). Bitte später probieren."),
+    ("error 429", "YouTube hat zu viele Anfragen gemeldet (Fehler 429). Bitte später probieren."),
     ("getaddrinfo", "Keine Internetverbindung."),
     ("failed to resolve", "Keine Internetverbindung."),
     ("no space left", "Auf dem Laufwerk ist kein Platz mehr."),
@@ -207,6 +215,9 @@ def normalize_url(text: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+KIND_LABELS = {"auto": "automatisch erkannt", "translated": "maschinell übersetzt"}
+
+
 @dataclass(frozen=True)
 class SubtitleTrack:
     code: str
@@ -228,6 +239,12 @@ class SubtitleTrack:
         if not known:
             return self.fallback_name.removesuffix(" (Original)") or self.code
         return f"{known[0]} ({self.region})" if self.region else known[0]
+
+    @property
+    def label(self) -> str:
+        """Name samt Herkunft, um Spuren derselben Sprache zu unterscheiden."""
+        kind = KIND_LABELS.get(self.kind)
+        return f"{self.name} – {kind}" if kind else self.name
 
     @property
     def iso639_2(self) -> str:
@@ -311,12 +328,11 @@ def fetch_info(url: str, runner: Runner) -> VideoInfo:
         raise EngineError("yt-dlp hat keine lesbaren Videodaten geliefert.")
 
 
-def default_track(info: VideoInfo) -> SubtitleTrack | None:
-    """Echte deutsche Untertitel, sonst die Originalsprache."""
+def original_track(info: VideoInfo) -> SubtitleTrack | None:
+    """Untertitel in der Originalsprache, echte vor automatisch erkannten."""
     original = (info.raw.get("language") or "").split("-")[0].lower()
     manual = [t for t in info.tracks if t.kind == "manual"]
     for candidates in (
-        [t for t in manual if t.language == "de"],
         [t for t in manual if t.language == original],
         [t for t in info.tracks if t.kind == "auto"],
         manual,
@@ -324,6 +340,12 @@ def default_track(info: VideoInfo) -> SubtitleTrack | None:
         if candidates:
             return candidates[0]
     return None
+
+
+def default_track(info: VideoInfo) -> SubtitleTrack | None:
+    """Echte deutsche Untertitel, sonst die Originalsprache."""
+    german = (t for t in info.tracks if t.kind == "manual" and t.language == "de")
+    return next(german, None) or original_track(info)
 
 
 # --------------------------------------------------------------------------- Download
@@ -418,11 +440,7 @@ class Downloader:
     def _run_steps(self) -> None:
         options = self.options
         # Ein fehlgeschlagener Teil (z. B. eine Sprache) soll die übrigen nicht verhindern.
-        cues = {}
-        if options.needs_subtitles:
-            for track in options.tracks:
-                if loaded := self._attempt(f"Untertitel {track.name}", self._load_track, track):
-                    cues[track] = loaded
+        cues = self._load_tracks() if options.needs_subtitles else {}
         for track, track_cues in cues.items():
             if options.transcript:
                 text = subtitles.to_transcript(track_cues, options.timestamps)
@@ -474,6 +492,40 @@ class Downloader:
         if not path.is_file():
             raise EngineError("Es wurde keine Datei geliefert.")
         return path
+
+    def _load_tracks(self) -> dict[SubtitleTrack, list[subtitles.Cue]]:
+        """Lädt die gewählten Spuren.
+
+        Maschinell übersetzte Spuren beantwortet YouTube oft mit Fehler 429, alle anderen
+        sind davon nicht betroffen (https://github.com/yt-dlp/yt-dlp/issues/13831). Dann
+        springt die Originalsprache ein, statt dass gar kein Text gespeichert wird.
+        """
+        cues = {}
+        blocked = []
+        for track in self.options.tracks:
+            if track.kind == "translated" and blocked:
+                blocked.append(track)  # weitere Anfragen würden die Sperre nur verlängern
+                continue
+            try:
+                self.runner.check()
+                cues[track] = self._load_track(track)
+            except EngineError as error:
+                self.runner.log(f"Untertitel {track.label}: {error}")
+                if track.kind == "translated" and isinstance(error, RateLimited):
+                    blocked.append(track)
+                else:
+                    self.result.problems.append(f"Untertitel {track.label}: {error}")
+        if blocked:
+            message = (f"Untertitel {', '.join(track.name for track in blocked)}: YouTube blockiert "
+                       "maschinell übersetzte Untertitel gerade (Fehler 429).")
+            original = original_track(self.info)
+            if original and original not in self.options.tracks:
+                loaded = self._attempt(f"Untertitel {original.label}", self._load_track, original)
+                if loaded:
+                    cues[original] = loaded
+                    message += f" Stattdessen wurde die Originalsprache verwendet: {original.label}."
+            self.result.problems.append(message)
+        return cues
 
     def _load_track(self, track: SubtitleTrack) -> list[subtitles.Cue]:
         automatic = track.kind != "manual"

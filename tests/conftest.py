@@ -40,6 +40,12 @@ def server(tmp_path_factory):
         def log_message(self, *args):
             pass
 
+        def do_GET(self):  # noqa: N802
+            if self.path.startswith("/limited"):
+                self.send_error(429)
+            else:
+                super().do_GET()
+
     httpd = http.server.ThreadingHTTPServer(
         ("127.0.0.1", 0), functools.partial(Handler, directory=root))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -69,7 +75,7 @@ def make_info(base):
     return {
         "id": "abcdefghijk", "title": 'Test: "Größe" / Teil 1?', "channel": "Kanal",
         "duration": 3, "language": "en", "ext": "mp4", "extractor": "youtube",
-        "extractor_key": "Youtube", "thumbnail": f"{base}/thumb.png",
+        "extractor_key": "Youtube", "webpage_url": f"{base}/watch", "thumbnail": f"{base}/thumb.png",
         "thumbnails": [{"url": f"{base}/thumb.png", "id": "0"}],
         "formats": [
             {"format_id": "a", "url": f"{base}/a.m4a", "ext": "m4a", "vcodec": "none",

@@ -118,6 +118,33 @@ def test_failed_language_does_not_stop_the_rest(served_info, tmp_path):
     assert len(result.problems) == 1 and "Französisch" in result.problems[0]
 
 
+def limit_translations(raw):
+    for code in ("fr", "de"):
+        for entry in raw["automatic_captions"][code]:
+            entry["url"] = entry["url"].rsplit("/", 1)[0] + f"/limited?tlang={code}"
+
+
+def test_blocked_translation_falls_back_to_original(served_info, tmp_path):
+    limit_translations(served_info)
+    del served_info["subtitles"]
+    result, log = download(served_info, tmp_path, transcript=True, video=True,
+                           video_subtitles="burn", tracks=[SubtitleTrack("de", "translated")])
+    assert [p.name.partition(".")[2] for p in result.files] == ["en.auto.txt", "mp4"], log
+    assert result.files[0].read_text(encoding="utf-8-sig") == "Hello there.\n"
+    (problem,) = result.problems
+    assert "Deutsch" in problem and "429" in problem
+    assert "Englisch – automatisch erkannt" in problem
+
+
+def test_blocked_translations_keep_other_choices(served_info, tmp_path):
+    limit_translations(served_info)
+    result, log = download(served_info, tmp_path, srt=True,
+                           tracks=[SubtitleTrack("de", "translated"), FR, EN])
+    assert [p.name.partition(".")[2] for p in result.files] == ["en-GB.srt"], log
+    (problem,) = result.problems
+    assert "Deutsch, Französisch" in problem and "Stattdessen" not in problem
+
+
 def test_manual_and_automatic_track_of_same_language(served_info, tmp_path):
     result, _ = download(served_info, tmp_path, srt=True,
                          tracks=[DE, SubtitleTrack("de", "translated"),

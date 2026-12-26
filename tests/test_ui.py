@@ -48,7 +48,7 @@ def test_analyze_and_download(window, server, served_info, monkeypatch, tmp_path
     assert [t.code for t in window.options().tracks] == ["de"]
     window.filter.setText("franz")
     assert [i.text() for i in window._items() if not i.isHidden()] == [
-        "Französisch – maschinell übersetzt"]
+        "Französisch – maschinell übersetzt (oft blockiert)"]
     assert window.options().video_subtitles == engine.SUBS_EMBED
     window.download()
     assert window.cancel_button.isEnabled() and not window.download_button.isEnabled()

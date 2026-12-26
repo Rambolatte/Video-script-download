@@ -32,10 +32,6 @@ QPushButton#primary:hover { background: #a92722; }
 QPushButton#primary:disabled { background: palette(mid); color: palette(dark); }
 """
 
-KIND_LABELS = {"manual": "", "auto": " – automatisch erkannt",
-               "translated": " – maschinell übersetzt"}
-
-
 class Task(QObject):
     """Führt eine Funktion in einem Thread aus; die Signale kommen im UI-Thread an."""
 
@@ -348,7 +344,11 @@ class MainWindow(QMainWindow):
         self.languages.clear()
         preselected = engine.default_track(info)
         for track in info.tracks:
-            item = QListWidgetItem(track.name + KIND_LABELS[track.kind])
+            item = QListWidgetItem(track.label)
+            if track.kind == "translated":
+                item.setText(f"{track.label} (oft blockiert)")
+                item.setToolTip("YouTube blockiert übersetzte Untertitel oft (Fehler 429).\n"
+                                "Dann wird die Originalsprache verwendet.")
             item.setData(Qt.ItemDataRole.UserRole, track)
             item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if track == preselected

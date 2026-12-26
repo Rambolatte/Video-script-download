@@ -13,6 +13,9 @@ Windows-App: YouTube-Link einfügen, auswählen, herunterladen.
 Datei herunterladen und starten. Falls Windows warnt (die App ist nicht signiert):
 **Weitere Informationen → Trotzdem ausführen**.
 
+Maschinell übersetzte Untertitel blockiert YouTube oft (Fehler 429). Die App nimmt dann die
+Originalsprache.
+
 Downloads gehen nicht mehr? In der App auf **yt-dlp aktualisieren** klicken.
 
 Playlists, laufende Livestreams und Videos mit Anmeldepflicht werden nicht unterstützt.
