@@ -284,3 +284,34 @@ def test_fetch_playlist(server):
     assert [(e.url[-11:], e.title) for e in playlist.entries] == [
         ("aaaaaaaaaaa", "Eins"), ("bbbbbbbbbbb", "Zwei")]
     assert playlist.unavailable == 1
+
+
+def forbid_media(raw, webpage):
+    base = raw["webpage_url"].rsplit("/", 1)[0]
+    for fmt in raw["formats"]:
+        fmt["url"] = f"{base}/forbidden/{fmt['format_id']}"
+    raw["webpage_url"] = f"{base}/{webpage}"
+
+
+def test_forbidden_media_is_retried(served_info, tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, "_RETRY_SECONDS", 0)
+    # Der erste Versuch samt yt-dlps eigener Wiederholung scheitert, der zweite klappt.
+    forbid_media(served_info, "flaky/1/both.mp4")
+    result, log = download(served_info, tmp_path, video=True)
+    assert result.problems == [], log
+    assert [s["codec_type"] for s in probe(result.files[0])] == ["video", "audio"]
+    assert "403" in log
+
+
+def test_forbidden_media_gives_up(served_info, tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, "_RETRY_SECONDS", 0)
+    forbid_media(served_info, "forbidden/watch")
+    steps = []
+    options = Options(tmp_path, [DE], transcript=True, audio="mp3")
+    result = Downloader(engine.parse_info(served_info), options, Runner(),
+                        lambda text, percent: steps.append(text)).run()
+    assert [path.suffix for path in result.files] == [".txt"]
+    assert len(result.problems) == 1 and "403" in result.problems[0]
+    assert [text for text in steps if "Versuch" in text] == [
+        "YouTube hat abgelehnt, Versuch 2 von 3 folgt",
+        "YouTube hat abgelehnt, Versuch 3 von 3 folgt"]

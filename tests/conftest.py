@@ -43,6 +43,8 @@ def server(tmp_path_factory):
         '<?xml version="1.0"?><rss version="2.0"><channel><title>Meine Liste</title>'
         f"{items}</channel></rss>")
 
+    seen = {}
+
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -50,6 +52,17 @@ def server(tmp_path_factory):
         def do_GET(self):  # noqa: N802
             if self.path.startswith("/limited"):
                 self.send_error(429)
+            elif self.path.startswith("/forbidden"):
+                self.send_error(403)
+            elif self.path.startswith("/flaky/"):
+                # /flaky/<n>/datei: die ersten n Anfragen werden abgelehnt.
+                _, _, count, name = self.path.split("/")
+                seen[self.path] = seen.get(self.path, 0) + 1
+                if seen[self.path] <= int(count):
+                    self.send_error(403)
+                else:
+                    self.path = f"/{name}"
+                    super().do_GET()
             else:
                 super().do_GET()
 

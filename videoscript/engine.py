@@ -52,6 +52,10 @@ class RateLimited(EngineError):
     """YouTube antwortet mit HTTP 429."""
 
 
+class Forbidden(EngineError):
+    """YouTube hat die Datei mit HTTP 403 abgelehnt."""
+
+
 class BotCheck(EngineError):
     """YouTube verlangt eine Anmeldung; weitere Anfragen verlängern die Sperre nur."""
 
@@ -143,7 +147,8 @@ class Runner:
             # yt-dlp meldet 429 zunächst als Warnung und kann danach an etwas anderem scheitern.
             limited = any("error 429" in line.lower() for line in output)
             kind = (BotCheck if "not a bot" in message.lower()
-                    else RateLimited if limited else EngineError)
+                    else RateLimited if limited
+                    else Forbidden if "error 403" in message.lower() else EngineError)
             raise kind(explain_error(message))
 
     def capture(self, command: list[str]) -> str:
@@ -183,7 +188,8 @@ _ERRORS = [
     ("getaddrinfo", "Keine Internetverbindung."),
     ("failed to resolve", "Keine Internetverbindung."),
     ("no space left", "Auf dem Laufwerk ist kein Platz mehr."),
-    ("403", "YouTube hat den Download abgelehnt (Fehler 403). Meist hilft „yt-dlp aktualisieren“."),
+    ("error 403", "YouTube hat den Download abgelehnt (Fehler 403). Das passiert zeitweise. Bitte "
+                  "etwas später noch einmal versuchen oder „yt-dlp aktualisieren“ anklicken."),
 ]
 
 
@@ -498,6 +504,9 @@ def _unique(path: Path, suffix: str) -> Path:
     return candidate
 
 
+_RETRY_SECONDS = 4
+
+
 class Downloader:
     def __init__(self, info: VideoInfo, options: Options, runner: Runner,
                  progress: Callable[[str, float | None], None] = lambda text, percent: None,
@@ -558,7 +567,28 @@ class Downloader:
 
     # -- einzelne Teile
 
-    def _ytdlp(self, label: str, *args: str) -> None:
+    def _ytdlp_media(self, label: str, *args: str) -> None:
+        """Lädt Bild oder Ton und versucht es bei Fehler 403 auf anderem Weg noch einmal.
+
+        YouTube lehnt Dateien des Zugangs "visionos" zeitweise ab, ein neuer Versuch oder
+        ein anderer Zugang klappt meist (https://github.com/yt-dlp/yt-dlp/issues/18323).
+        """
+        without_visionos = ("--extractor-args", "youtube:player_client=default,-visionos")
+        # Beim ersten Versuch wirkt die Option nur, falls yt-dlp die Adressen neu holen muss.
+        attempts = [(False, without_visionos), (True, ()), (True, without_visionos)]
+        for number, (fresh, extra) in enumerate(attempts, 1):
+            try:
+                return self._ytdlp(label, *extra, *args, fresh=fresh)
+            except Forbidden as error:
+                if number == len(attempts) or not self.info.raw.get("webpage_url"):
+                    raise
+                self.runner.log(f"{label}: {error}")
+                self.progress(f"YouTube hat abgelehnt, Versuch {number + 1} von "
+                              f"{len(attempts)} folgt", None)
+                self.runner.pause(_RETRY_SECONDS)
+
+    def _ytdlp(self, label: str, *args: str, fresh: bool = False) -> None:
+        """Nutzt die schon geholten Videodaten oder fragt sie mit `fresh` neu ab."""
         self.progress(label, None)
 
         def on_line(line: str) -> bool:
@@ -575,10 +605,12 @@ class Downloader:
             self.progress(label + details, value)
             return True
 
+        source = (("--", self.info.raw["webpage_url"]) if fresh
+                  else ("--load-info-json", "info.json"))
         self.runner.stream(ytdlp_command(
-            "--load-info-json", "info.json", "--newline", "--no-mtime", "--progress-template",
+            "--newline", "--no-mtime", "--progress-template",
             "download:@@%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
-            *args), self.tmp, on_line)
+            *args, *source), self.tmp, on_line)
 
     def _expect(self, name: str) -> Path:
         path = self.tmp / name
@@ -646,20 +678,20 @@ class Downloader:
 
     def _audio(self) -> None:
         audio = self.options.audio
-        self._ytdlp("Audio laden", "--format", "ba/b", "--format-sort",
-                    "acodec:aac" if audio == "m4a" else "abr", "--extract-audio",
-                    "--audio-format", audio, "--audio-quality", "0",
-                    "--output", "audio.%(ext)s")
+        self._ytdlp_media("Audio laden", "--format", "ba/b", "--format-sort",
+                          "acodec:aac" if audio == "m4a" else "abr", "--extract-audio",
+                          "--audio-format", audio, "--audio-quality", "0",
+                          "--output", "audio.%(ext)s")
         self._save(self._expect(f"audio.{audio}"), f".{audio}")
 
     def _video(self, cues: dict[SubtitleTrack, list[subtitles.Cue]]) -> None:
         quality = self.options.quality
         # H.264/AAC bevorzugen: das spielt jeder Windows-Player ohne Zusatz-Codecs.
         resolution = f"res:{quality}" if quality else "res"
-        self._ytdlp("Video laden", "--format", "bv*+ba/b",
-                    "--format-sort", f"{resolution},fps,vcodec:h264,acodec:aac",
-                    "--merge-output-format", "mp4", "--remux-video", "mp4",
-                    "--output", "video.%(ext)s")
+        self._ytdlp_media("Video laden", "--format", "bv*+ba/b",
+                          "--format-sort", f"{resolution},fps,vcodec:h264,acodec:aac",
+                          "--merge-output-format", "mp4", "--remux-video", "mp4",
+                          "--output", "video.%(ext)s")
         source = self._expect("video.mp4")
         mode = self.options.video_subtitles
         if cues and mode == SUBS_EMBED:
