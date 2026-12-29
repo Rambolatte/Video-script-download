@@ -197,10 +197,11 @@ def test_subfolder_only_when_something_was_saved(served_info, tmp_path):
 
 def test_playlist_folder_and_path_length(served_info, tmp_path):
     served_info["title"] = "x" * 200
-    result, _ = download(served_info, tmp_path, subfolder=True, playlist="Meine: Liste",
+    result, _ = download(served_info, tmp_path, subfolder=True, playlist="Meine: Liste", prefix="07 - ",
                          tracks=[DE], srt=True)
     (path,) = result.files
     folder, sub, name = path.relative_to(tmp_path).parts
+    assert sub.startswith("07 - x") and name.startswith("07 - x")
     assert (folder, len(sub), len(name)) == ("Meine Liste", 60, 80 + len(".de.srt"))
 
 
@@ -281,8 +282,8 @@ def test_long_queue_pauses_and_can_be_cancelled(tmp_path, monkeypatch):
 def test_fetch_playlist(server):
     playlist = engine.fetch_playlist(f"{server}/playlist.xml", Runner())
     assert playlist.title == "Meine Liste"
-    assert [(e.url[-11:], e.title) for e in playlist.entries] == [
-        ("aaaaaaaaaaa", "Eins"), ("bbbbbbbbbbb", "Zwei")]
+    assert [(e.url[-11:], e.title, e.position) for e in playlist.entries] == [
+        ("aaaaaaaaaaa", "Eins", 1), ("bbbbbbbbbbb", "Zwei", 3)]
     assert playlist.unavailable == 1
 
 

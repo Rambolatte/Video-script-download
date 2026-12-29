@@ -127,7 +127,7 @@ def test_several_videos_with_folders(window, served_info, monkeypatch, tmp_path)
     wait(window)
     target = tmp_path / "ziel"
     assert sorted(str(p.relative_to(target).as_posix()) for p in target.rglob("*.*")) == [
-        "A/A.de.txt", "A/A.mp4", "C/C.mp4"]
+        "1 - A/1 - A.de.txt", "1 - A/1 - A.mp4", "2 - C/2 - C.mp4"]
     assert "C: Dieses Video hat keine Untertitel." in window.messages[-1]
 
 
@@ -176,8 +176,9 @@ def test_checked_boxes_look_different(window, raw_info):
 
 
 def playlist_window(window, monkeypatch, served_info, link):
-    entries = [engine.PlaylistEntry(f"https://www.youtube.com/watch?v={c * 11}", c, "Kanal", 60)
-               for c in "ABCDE"]
+    entries = [engine.PlaylistEntry(
+        f"https://www.youtube.com/watch?v={c * 11}", c, "Kanal", 60, n)
+        for n, c in enumerate("ABCDE", 1)]
     fetched = []
 
     def fetch(url, runner):
@@ -229,7 +230,18 @@ def test_playlist(window, monkeypatch, served_info, tmp_path):
     assert fetched == ["A", "B", "C"]
     target = tmp_path / "ziel"
     assert sorted(p.relative_to(target).as_posix() for p in target.rglob("*.txt")) == [
-        "Liste/B.en.auto.txt", "Liste/C.en.auto.txt"]
+        "Liste/2 - B.en.auto.txt", "Liste/3 - C.en.auto.txt"]
+
+
+def test_numbers_keep_the_playlist_order(window, raw_info):
+    entries = [ui.Video.from_entry(engine.PlaylistEntry(str(n), f"Folge {n}", position=n), "P")
+               for n in (1, 2, 12)]
+    window.show_videos([*entries, ui.Video.from_info(engine.parse_info(raw_info))])
+    prefixes = [window.options(video).prefix for video in window.videos]
+    assert prefixes == ["01 - ", "02 - ", "12 - ", ""], "ein einzelnes Video braucht keine Nummer"
+    assert window.video_list.item(2).text().startswith("12. Folge 12")
+    window.numbered.setChecked(False)
+    assert window.options(window.videos[0]).prefix == ""
 
 
 @pytest.mark.parametrize("answer, titles", [(True, "ABCDE"), (False, "A"), (None, "")])

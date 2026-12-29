@@ -127,6 +127,7 @@ class Video:
     channel: str = ""
     duration: int = 0
     playlist: str = ""
+    number: int = 0  # Platz in der Playlist oder unter den einzelnen Links, 0 = ohne
     info: VideoInfo | None = None
     thumbnail: bytes = b""
     selected: list[SubtitleTrack] = field(default_factory=list)
@@ -141,7 +142,7 @@ class Video:
 
     @classmethod
     def from_entry(cls, entry: PlaylistEntry, playlist: str) -> Video:
-        return cls(entry.url, entry.title, entry.channel, entry.duration, playlist)
+        return cls(entry.url, entry.title, entry.channel, entry.duration, playlist, entry.position)
 
     def set_info(self, info: VideoInfo) -> None:
         self.info = info
@@ -168,7 +169,8 @@ class Video:
             parts.append(f"Sprache: {', '.join(labels) or 'keine'}")
         else:
             parts.append("keine Untertitel vorhanden")
-        return f"{self.title}\n{' · '.join(part for part in parts if part)}"
+        number = f"{self.number}. " if self.number else ""
+        return f"{number}{self.title}\n{' · '.join(part for part in parts if part)}"
 
 
 class LinkFields(QScrollArea):
@@ -294,6 +296,14 @@ class MainWindow(QMainWindow):
         folder_row.addWidget(self.folder_button)
         folder_row.addWidget(open_button)
         self.subfolder = QCheckBox("Für jedes Video einen eigenen Ordner anlegen")
+        self.numbered = QCheckBox("Bei mehreren Videos nummerieren (1, 2, 3 …)")
+        self.numbered.setToolTip("Setzt den Platz in der Playlist vor jeden Dateinamen, "
+                                 "damit die Reihenfolge erhalten bleibt.")
+        naming_row = QHBoxLayout()
+        naming_row.addWidget(self.subfolder)
+        naming_row.addSpacing(20)
+        naming_row.addWidget(self.numbered)
+        naming_row.addStretch()
 
         self.status = QLabel(wordWrap=True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
@@ -335,7 +345,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.video_list)
         layout.addLayout(columns, 1)
         layout.addLayout(folder_row)
-        layout.addWidget(self.subfolder)
+        layout.addLayout(naming_row)
         layout.addWidget(self.status)
         layout.addWidget(self.bar)
         layout.addWidget(self.log)
@@ -405,14 +415,14 @@ class MainWindow(QMainWindow):
     def _persisted(self) -> dict[str, QCheckBox]:
         return {"video": self.video, "audio": self.audio, "transcript": self.transcript,
                 "timestamps": self.timestamps, "srt": self.srt, "thumbnail": self.thumbnail,
-                "subfolder": self.subfolder}
+                "subfolder": self.subfolder, "numbered": self.numbered}
 
     def _restore(self) -> None:
         downloads = QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.DownloadLocation) or str(Path.home())
         self.folder.setText(str(self.settings.value("folder", downloads)))
         for name, box in self._persisted().items():
-            default = name in ("video", "transcript")
+            default = name in ("video", "transcript", "numbered")
             box.setChecked(self.settings.value(name, default, type=bool))
         for name, combo, default in (("video_subs", self.video_subs, engine.SUBS_EMBED),
                                      ("audio_format", self.audio_format, "mp3")):
@@ -433,7 +443,7 @@ class MainWindow(QMainWindow):
         many, compact = len(self.videos) > 1, len(self.videos) >= COMPACT_FROM
         has_subtitles = self._subtitles_possible()
         for widget in (self.links, self.add_button, self.analyze_button, self.update_button,
-                       self.folder_button, self.subfolder):
+                       self.folder_button, self.subfolder, self.numbered):
             widget.setEnabled(not busy)
         self.install_button.setEnabled(not busy)
         self.count_row.setVisible(many)
@@ -580,6 +590,10 @@ class MainWindow(QMainWindow):
 
     def show_videos(self, videos: list[Video], problems: list[str] | None = None) -> None:
         self.videos = videos
+        single = [video for video in videos if not video.playlist]
+        if len(single) > 1:
+            for number, video in enumerate(single, 1):
+                video.number = number
 
         self.quality.clear()
         self.quality.addItem("Beste Qualität", None)
@@ -751,6 +765,13 @@ class MainWindow(QMainWindow):
 
     # -- Herunterladen
 
+    def _prefix(self, video: Video) -> str:
+        """Etwa "07 - "; mit führenden Nullen, damit jedes Programm richtig sortiert."""
+        if not self.numbered.isChecked() or not video.number:
+            return ""
+        highest = max(v.number for v in self.videos if v.playlist == video.playlist)
+        return f"{video.number:0{len(str(highest))}} - "
+
     def options(self, video: Video) -> Options:
         # Hat kein Video Untertitel, sind diese Felder gesperrt und ihre Häkchen zählen nicht.
         possible = self._subtitles_possible()
@@ -758,6 +779,7 @@ class MainWindow(QMainWindow):
             output_dir=Path(self.folder.text()),
             subfolder=self.subfolder.isChecked(),
             playlist=video.playlist,
+            prefix=self._prefix(video),
             tracks=video.selected,
             video=self.video.isChecked(),
             quality=self.quality.currentData(),

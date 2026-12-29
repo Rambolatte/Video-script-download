@@ -371,6 +371,7 @@ class PlaylistEntry:
     title: str
     channel: str = ""
     duration: int = 0
+    position: int = 0  # Platz in der Playlist, ab 1
 
 
 @dataclass
@@ -388,7 +389,8 @@ def fetch_playlist(url: str, runner: Runner) -> Playlist:
     except json.JSONDecodeError:
         raise EngineError("yt-dlp hat keine lesbaren Playlist-Daten geliefert.")
     playlist = Playlist(raw.get("title") or "Playlist", [])
-    for entry in raw.get("entries") or []:
+    # Nicht verfügbare Videos zählen mit, damit die Nummern denen auf YouTube entsprechen.
+    for position, entry in enumerate(raw.get("entries") or [], 1):
         title = (entry or {}).get("title") or ""
         try:
             video = parse_link((entry or {}).get("url") or "").video
@@ -399,7 +401,7 @@ def fetch_playlist(url: str, runner: Runner) -> Playlist:
             continue
         playlist.entries.append(PlaylistEntry(
             video, title or video, entry.get("channel") or entry.get("uploader") or "",
-            int(entry.get("duration") or 0)))
+            int(entry.get("duration") or 0), position))
     if not playlist.entries:
         raise EngineError("Die Playlist enthält keine verfügbaren Videos.")
     return playlist
@@ -454,6 +456,7 @@ class Options:
     thumbnail: bool = False
     subfolder: bool = False  # eigener Ordner mit dem Namen des Videos
     playlist: str = ""  # Name der Playlist, ergibt einen gemeinsamen Ordner
+    prefix: str = ""  # steht vor dem Dateinamen, z. B. "01 - "
 
     def problem(self) -> str | None:
         """Meldung, falls die Auswahl nicht ausführbar ist."""
@@ -748,15 +751,16 @@ class Downloader:
 
     def _target(self, suffix: str) -> Path:
         # In Unterordnern kürzer: Windows erlaubt für den ganzen Pfad nur 260 Zeichen.
+        title = self.options.prefix + self.info.title
         folders = []
         if self.options.playlist:
             folders.append(safe_filename(self.options.playlist, 60))
         if self.options.subfolder:
-            folders.append(safe_filename(self.info.title, 60))
+            folders.append(safe_filename(title, 60))
         folder = self.options.output_dir.joinpath(*folders)
         # Erst hier anlegen, damit nach einem Fehlschlag kein leerer Ordner bleibt.
         folder.mkdir(parents=True, exist_ok=True)
-        return _unique(folder / safe_filename(self.info.title, 80 if folders else 120), suffix)
+        return _unique(folder / safe_filename(title, 80 if folders else 120), suffix)
 
     def _save(self, source: Path, suffix: str) -> None:
         target = self._target(suffix)
