@@ -43,6 +43,29 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\VideoScriptDownload.exe"; Tas
 
 [Run]
 Filename: "{app}\VideoScriptDownload.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; Nach einem Update aus der App heraus die neue Version gleich wieder öffnen.
+Filename: "{app}\VideoScriptDownload.exe"; Flags: nowait; Check: IsUpdate
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\tools"
+
+[Code]
+{ Die App startet den Installer mit /UPDATE=1 und beendet sich dann. }
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
+function InitializeSetup: Boolean;
+var
+  I: Integer;
+begin
+  if IsUpdate then
+    for I := 1 to 60 do
+    begin
+      if not CheckForMutexes('VideoScriptDownloadRunning') then
+        Break;
+      Sleep(500);
+    end;
+  Result := True;
+end;

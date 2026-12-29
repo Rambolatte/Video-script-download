@@ -36,6 +36,13 @@ def server(tmp_path_factory):
     (root / "de.json3").write_text(json3("Schöne Grüße.", "Zweite Zeile."), encoding="utf-8")
     (root / "en.json3").write_text(json3("Hello there."), encoding="utf-8")
 
+    items = "".join(
+        f"<item><title>{title}</title><link>https://www.youtube.com/watch?v={id}</link></item>"
+        for title, id in (("Eins", "a" * 11), ("[Private video]", "c" * 11), ("Zwei", "b" * 11)))
+    (root / "playlist.xml").write_text(
+        '<?xml version="1.0"?><rss version="2.0"><channel><title>Meine Liste</title>'
+        f"{items}</channel></rss>")
+
     class Handler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args):
             pass

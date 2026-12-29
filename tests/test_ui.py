@@ -6,7 +6,7 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from videoscript import engine, ui
+from videoscript import engine, ui, updater
 
 
 @pytest.fixture
@@ -60,7 +60,7 @@ def test_analyze_and_download(window, server, served_info, monkeypatch, tmp_path
 
 
 def test_nothing_selected(window, raw_info):
-    window.show_videos([ui.Video(engine.parse_info(raw_info))])
+    window.show_videos([ui.Video.from_info(engine.parse_info(raw_info))])
     for box in window._persisted().values():
         box.setChecked(False)
     window.download()
@@ -80,7 +80,7 @@ def test_failure_is_shown_and_unlocks(window, monkeypatch):
 
 def test_video_without_subtitles_can_be_downloaded(window, raw_info):
     del raw_info["subtitles"], raw_info["automatic_captions"]
-    window.show_videos([ui.Video(engine.parse_info(raw_info))])
+    window.show_videos([ui.Video.from_info(engine.parse_info(raw_info))])
     options = window.options(window.videos[0])
     assert options.video and not options.transcript and not options.needs_subtitles
     assert options.problem() is None
@@ -119,7 +119,7 @@ def test_several_videos_with_folders(window, served_info, monkeypatch, tmp_path)
     window.links.edits()[0].setText(" ".join([*LINKS, LINKS[0]]))
     window.analyze()
     wait(window)
-    assert [video.info.title for video in window.videos] == ["A", "C"]
+    assert [video.title for video in window.videos] == ["A", "C"]
     assert "privat" in window.messages[-1]
 
     window.subfolder.setChecked(True)
@@ -135,7 +135,7 @@ def test_languages_belong_to_each_video(window, raw_info):
     other = copy.deepcopy(raw_info)
     other["title"] = "Zweites"
     del other["subtitles"]
-    window.show_videos([ui.Video(engine.parse_info(raw_info)), ui.Video(engine.parse_info(other))])
+    window.show_videos([ui.Video.from_info(engine.parse_info(raw_info)), ui.Video.from_info(engine.parse_info(other))])
     assert [[t.code for t in v.selected] for v in window.videos] == [["de"], ["en-orig"]]
 
     for item in window._items():
@@ -152,7 +152,7 @@ def test_languages_belong_to_each_video(window, raw_info):
 
 
 def test_missing_language_names_the_video(window, raw_info):
-    videos = [ui.Video(engine.parse_info(raw_info)), ui.Video(engine.parse_info(raw_info))]
+    videos = [ui.Video.from_info(engine.parse_info(raw_info)), ui.Video.from_info(engine.parse_info(raw_info))]
     window.show_videos(videos)
     videos[1].selected = []
     window.download()
@@ -161,7 +161,7 @@ def test_missing_language_names_the_video(window, raw_info):
 
 
 def test_checked_boxes_look_different(window, raw_info):
-    window.show_videos([ui.Video(engine.parse_info(raw_info))])
+    window.show_videos([ui.Video.from_info(engine.parse_info(raw_info))])
     QApplication.processEvents()
 
     def colors(checked):
@@ -173,3 +173,82 @@ def test_checked_boxes_look_different(window, raw_info):
     green = QColor("#2ea44f").name()
     assert green in colors(True) and green not in colors(False)
     assert "#ffffff" in colors(True), "Häkchen fehlt"
+
+
+def playlist_window(window, monkeypatch, served_info, link):
+    entries = [engine.PlaylistEntry(f"https://www.youtube.com/watch?v={c * 11}", c, "Kanal", 60)
+               for c in "ABCDE"]
+    fetched = []
+
+    def fetch(url, runner):
+        fetched.append(url[-1])
+        raw = copy.deepcopy(served_info)
+        raw["title"] = url[-1]
+        return engine.parse_info(raw)
+
+    monkeypatch.setattr(engine, "fetch_info", fetch)
+    monkeypatch.setattr(engine, "fetch_playlist",
+                        lambda url, runner: engine.Playlist("Liste", entries, unavailable=2))
+    monkeypatch.setattr(ui, "_load_thumbnail", lambda url: b"")
+    window.links.edits()[0].setText(link)
+    window.analyze()
+    wait(window)
+    return fetched
+
+
+def test_playlist(window, monkeypatch, served_info, tmp_path):
+    fetched = playlist_window(window, monkeypatch, served_info,
+                              "https://www.youtube.com/playlist?list=PL123")
+    assert fetched == ["A"], "nur das erste Video wird vorab abgefragt"
+    assert "2 Video(s)" in window.messages[-1]
+    assert "automatisch" in window.video_list.item(1).text()
+    assert window.quality.findData(1080) > 0
+
+    # Englisch (automatisch) für alle, danach nur B und C herunterladen.
+    for item in window._items():
+        item.setCheckState(Qt.CheckState.Checked if "erkannt" in item.text()
+                           else Qt.CheckState.Unchecked)
+    window.apply_button.click()
+    window._include_all(False)
+    window.download()
+    assert "mindestens ein Video" in window.messages[-1]
+    for row in (1, 2):
+        window.video_list.item(row).setCheckState(Qt.CheckState.Checked)
+    assert window.video_count.text() == "2 von 5 Videos ausgewählt"
+
+    window.video_list.setCurrentRow(1)
+    assert window.load_button.isVisible() and not window.languages.isVisible()
+    window.load_button.click()
+    wait(window)
+    assert window.languages.isVisible()
+    assert [t.code for t in window.videos[1].selected] == ["en-orig"]
+
+    window.video.setChecked(False)
+    window.download()
+    wait(window)
+    assert fetched == ["A", "B", "C"]
+    target = tmp_path / "ziel"
+    assert sorted(p.relative_to(target).as_posix() for p in target.rglob("*.txt")) == [
+        "Liste/B.en.auto.txt", "Liste/C.en.auto.txt"]
+
+
+@pytest.mark.parametrize("answer, titles", [(True, "ABCDE"), (False, "A"), (None, "")])
+def test_link_with_video_and_playlist_asks(window, monkeypatch, served_info, answer, titles):
+    monkeypatch.setattr(ui.MainWindow, "_ask_for_playlist", lambda self: answer)
+    playlist_window(window, monkeypatch, served_info,
+                    "https://www.youtube.com/watch?v=AAAAAAAAAAA&list=PL123")
+    assert "".join(video.title for video in window.videos) == titles
+
+
+def test_update_is_offered_and_installed(window, monkeypatch, tmp_path):
+    update = updater.Update("9.0.0", "https://example.invalid", 1, "00")
+    launched = []
+    monkeypatch.setattr(updater, "download", lambda u, runner, progress: tmp_path / "setup.exe")
+    monkeypatch.setattr(updater, "launch", launched.append)
+    window.offer_update(None)
+    assert not window.banner.isVisible()
+    window.offer_update(update)
+    assert window.banner.isVisible() and "9.0.0" in window.banner_text.text()
+    window.install_button.click()
+    wait(window)
+    assert launched == [tmp_path / "setup.exe"] and not window.isVisible()

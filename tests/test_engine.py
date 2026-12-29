@@ -1,3 +1,4 @@
+import copy
 import json
 import subprocess
 import threading
@@ -6,30 +7,40 @@ import time
 import pytest
 
 from videoscript import engine
-from videoscript.engine import Downloader, EngineError, Options, Runner, SubtitleTrack
+from videoscript.engine import Downloader, EngineError, Job, Options, Runner, SubtitleTrack
 
 DE = SubtitleTrack("de", "manual", "German")
 EN = SubtitleTrack("en-GB", "manual", "English (UK)")
 FR = SubtitleTrack("fr", "translated", "French")
 
 
-@pytest.mark.parametrize("text", [
-    "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123&index=2",
-    "youtu.be/dQw4w9WgXcQ?si=abc", " https://m.youtube.com/shorts/dQw4w9WgXcQ ",
-    "https://music.youtube.com/watch?v=dQw4w9WgXcQ", "https://youtube.com/live/dQw4w9WgXcQ?t=3",
+VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+PLAYLIST = "https://www.youtube.com/playlist?list=PL123"
+
+
+@pytest.mark.parametrize("text, video, playlist", [
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123&index=2", VIDEO, PLAYLIST),
+    ("https://youtube.com/playlist?list=PL123&si=x", "", PLAYLIST),
+    ("https://music.youtube.com/playlist?list=PL123", "", PLAYLIST),
+    ("https://youtu.be/dQw4w9WgXcQ?list=PL123", VIDEO, PLAYLIST),
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ", VIDEO, ""),
+    ("youtu.be/dQw4w9WgXcQ?si=abc", VIDEO, ""),
+    (" https://m.youtube.com/shorts/dQw4w9WgXcQ ", VIDEO, ""),
+    ("https://music.youtube.com/watch?v=dQw4w9WgXcQ", VIDEO, ""),
+    ("https://youtube.com/live/dQw4w9WgXcQ?t=3", VIDEO, ""),
 ])
-def test_normalize_url(text):
-    assert engine.normalize_url(text) == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+def test_parse_link(text, video, playlist):
+    assert engine.parse_link(text) == engine.Link(video, playlist)
 
 
 @pytest.mark.parametrize("text", [
     "", "hallo", "https://example.com/watch?v=dQw4w9WgXcQ", "https://youtube.com/watch?v=kurz",
-    "https://youtube.com/@kanal", "https://youtube.com/playlist?list=PL1", "http://[kaputt",
-    "--exec=calc",
+    "https://youtube.com/@kanal", "https://youtube.com/playlist", "http://[kaputt",
+    "--exec=calc", "https://youtube.com/playlist?list=RDabc", "https://example.com/?list=PL123",
 ])
-def test_normalize_url_rejects(text):
+def test_parse_link_rejects(text):
     with pytest.raises(EngineError):
-        engine.normalize_url(text)
+        engine.parse_link(text)
 
 
 def test_parse_info(raw_info):
@@ -184,15 +195,92 @@ def test_subfolder_only_when_something_was_saved(served_info, tmp_path):
     assert result.problems and list(tmp_path.iterdir()) == [folder]
 
 
+def test_playlist_folder_and_path_length(served_info, tmp_path):
+    served_info["title"] = "x" * 200
+    result, _ = download(served_info, tmp_path, subfolder=True, playlist="Meine: Liste",
+                         tracks=[DE], srt=True)
+    (path,) = result.files
+    folder, sub, name = path.relative_to(tmp_path).parts
+    assert (folder, len(sub), len(name)) == ("Meine Liste", 60, 80 + len(".de.srt"))
+
+
 def test_download_all_continues_after_failure(served_info, tmp_path):
     info = engine.parse_info(served_info)
     blocker = tmp_path / "datei"
     blocker.write_text("")
     steps = []
     result = engine.download_all(
-        [(info, Options(blocker / "x", [DE], transcript=True)),
-         (info, Options(tmp_path, [DE], transcript=True))],
+        [Job("", "Eins", Options(blocker / "x", [DE], transcript=True), info),
+         Job("", "Zwei", Options(tmp_path, [DE], transcript=True), info)],
         Runner(), lambda text, percent: steps.append(text))
     assert len(result.files) == 1 and len(result.problems) == 1
-    assert result.problems[0].startswith(info.title)
+    assert result.problems[0].startswith("Eins: ")
     assert steps[-1].startswith("Video 2 von 2 · ")
+
+
+def test_jobs_without_info_are_resolved_late(served_info, tmp_path, monkeypatch):
+    def fetch(url, runner):
+        raw = copy.deepcopy(served_info)
+        raw["title"] = url
+        if url == "ohne":
+            del raw["subtitles"], raw["automatic_captions"]
+        if url == "kaputt":
+            raise EngineError("Das Video ist privat.")
+        return engine.parse_info(raw)
+
+    monkeypatch.setattr(engine, "fetch_info", fetch)
+    options = Options(tmp_path, transcript=True)
+    result = engine.download_all([
+        Job("auto", "auto", options),
+        Job("wunsch", "wunsch", options, wish=frozenset({("en", "auto")})),
+        Job("fehlt", "fehlt", options, wish=frozenset({("ja", "manual")})),
+        Job("kaputt", "kaputt", options), Job("ohne", "ohne", options)], Runner())
+    assert [p.name for p in result.files] == ["auto.de.txt", "wunsch.en.auto.txt", "fehlt.de.txt"]
+    assert [p.partition(":")[0] for p in result.problems] == ["fehlt", "kaputt", "ohne"]
+    assert "Stattdessen wurde Deutsch" in result.problems[0]
+
+
+def test_bot_check_stops_the_queue(tmp_path, monkeypatch):
+    calls = []
+
+    def fetch(url, runner):
+        calls.append(url)
+        raise engine.BotCheck("gesperrt")
+
+    monkeypatch.setattr(engine, "fetch_info", fetch)
+    result = engine.download_all(
+        [Job(url, url, Options(tmp_path, transcript=True)) for url in "abc"], Runner())
+    assert calls == ["a"]
+    assert "übrigen 2 Videos" in result.problems[-1]
+
+
+def test_blocked_translations_are_requested_once_per_queue(served_info, tmp_path):
+    limit_translations(served_info)
+    info = engine.parse_info(served_info)
+    log = []
+    options = Options(tmp_path, [SubtitleTrack("de", "translated")], transcript=True)
+    result = engine.download_all([Job("", t, options, info) for t in "ab"], Runner(log.append))
+    assert len(result.files) == 2 and len(result.problems) == 2
+    assert sum("429" in line and "WARNING" in line for line in log) == 1
+
+
+def test_long_queue_pauses_and_can_be_cancelled(tmp_path, monkeypatch):
+    def fetch(url, runner):
+        raise EngineError("egal")
+
+    monkeypatch.setattr(engine, "fetch_info", fetch)
+    runner = Runner()
+    threading.Timer(0.3, runner.cancel).start()
+    started = time.monotonic()
+    with pytest.raises(engine.Cancelled):
+        engine.download_all([Job("", str(i), Options(tmp_path, video=True)) for i in range(11)],
+                            runner)
+    assert time.monotonic() - started < 3
+
+
+def test_fetch_playlist(server):
+    playlist = engine.fetch_playlist(f"{server}/playlist.xml", Runner())
+    assert playlist.title == "Meine Liste"
+    assert [(e.url[-11:], e.title) for e in playlist.entries] == [
+        ("aaaaaaaaaaa", "Eins"), ("bbbbbbbbbbb", "Zwei")]
+    assert playlist.unavailable == 1

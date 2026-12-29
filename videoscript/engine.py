@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -50,6 +50,10 @@ class EngineError(Exception):
 
 class RateLimited(EngineError):
     """YouTube antwortet mit HTTP 429."""
+
+
+class BotCheck(EngineError):
+    """YouTube verlangt eine Anmeldung; weitere Anfragen verlängern die Sperre nur."""
 
 
 class Cancelled(Exception):
@@ -95,12 +99,12 @@ class Runner:
     def __init__(self, log: Callable[[str], None] = lambda line: None):
         self.log = log
         self._process: subprocess.Popen | None = None
-        self._cancelled = False
+        self._cancelled = threading.Event()
         self._lock = threading.Lock()
 
     def cancel(self) -> None:
         with self._lock:
-            self._cancelled = True
+            self._cancelled.set()
             process = self._process
             if process is None or process.poll() is not None:
                 return
@@ -111,8 +115,12 @@ class Runner:
                 os.killpg(process.pid, signal.SIGKILL)
 
     def check(self) -> None:
-        if self._cancelled:
+        if self._cancelled.is_set():
             raise Cancelled
+
+    def pause(self, seconds: float) -> None:
+        self._cancelled.wait(seconds)
+        self.check()
 
     def _start(self, command: list[str], cwd: Path | None, stderr: int) -> subprocess.Popen:
         with self._lock:
@@ -134,7 +142,8 @@ class Runner:
             message = (errors or output or ["Unbekannter Fehler"])[-1]
             # yt-dlp meldet 429 zunächst als Warnung und kann danach an etwas anderem scheitern.
             limited = any("error 429" in line.lower() for line in output)
-            kind = RateLimited if limited else EngineError
+            kind = (BotCheck if "not a bot" in message.lower()
+                    else RateLimited if limited else EngineError)
             raise kind(explain_error(message))
 
     def capture(self, command: list[str]) -> str:
@@ -188,9 +197,18 @@ def explain_error(message: str) -> str:
 
 # --------------------------------------------------------------------------- Videodaten
 
+_INVALID_LINK = "Das ist kein gültiger Link zu einem YouTube-Video oder einer Playlist."
 
-def normalize_url(text: str) -> str:
-    """Prüft den Link und reduziert ihn auf das einzelne Video."""
+
+@dataclass(frozen=True)
+class Link:
+    """Ein geprüfter Link; kann auf ein Video, eine Playlist oder beides zeigen."""
+
+    video: str = ""
+    playlist: str = ""
+
+
+def parse_link(text: str) -> Link:
     text = text.strip()
     if text and "://" not in text:
         text = "https://" + text
@@ -198,21 +216,36 @@ def normalize_url(text: str) -> str:
         parts = urllib.parse.urlsplit(text)
         host = (parts.hostname or "").removeprefix("www.").removeprefix("m.")
     except ValueError:
-        parts, host = None, ""
-    video_id = None
+        raise EngineError(_INVALID_LINK)
+    query = urllib.parse.parse_qs(parts.query)
+    segments = parts.path.strip("/").split("/")
+    video_id = ""
     if host == "youtu.be":
-        video_id = parts.path.strip("/").split("/")[0]
+        video_id = segments[0]
     elif host in ("youtube.com", "music.youtube.com", "youtube-nocookie.com"):
-        segments = parts.path.strip("/").split("/")
         if segments[0] == "watch":
-            video_id = urllib.parse.parse_qs(parts.query).get("v", [""])[0]
+            video_id = query.get("v", [""])[0]
         elif segments[0] in ("shorts", "live", "embed", "v") and len(segments) > 1:
             video_id = segments[1]
-        elif segments[0] == "playlist":
-            raise EngineError("Das ist eine Playlist. Bitte den Link eines einzelnen Videos nehmen.")
-    if not video_id or not re.fullmatch(r"[\w-]{11}", video_id, re.ASCII):
-        raise EngineError("Das ist kein gültiger Link zu einem YouTube-Video.")
-    return f"https://www.youtube.com/watch?v={video_id}"
+        elif segments[0] != "playlist":
+            raise EngineError(_INVALID_LINK)
+    else:
+        raise EngineError(_INVALID_LINK)
+    if not re.fullmatch(r"[\w-]{11}", video_id, re.ASCII):
+        video_id = ""
+    playlist_id = query.get("list", [""])[0]
+    if not re.fullmatch(r"[\w-]{2,}", playlist_id, re.ASCII):
+        playlist_id = ""
+    if playlist_id.startswith("RD"):
+        # „Mixe“ stellt YouTube endlos und für jeden anders zusammen.
+        if not video_id:
+            raise EngineError("YouTube-Mixe sind keine festen Playlists und gehen nicht.")
+        playlist_id = ""
+    if not video_id and not playlist_id:
+        raise EngineError(_INVALID_LINK)
+    return Link(
+        f"https://www.youtube.com/watch?v={video_id}" if video_id else "",
+        f"https://www.youtube.com/playlist?list={playlist_id}" if playlist_id else "")
 
 
 KIND_LABELS = {"auto": "automatisch erkannt", "translated": "maschinell übersetzt"}
@@ -303,8 +336,6 @@ def _qualities(info: dict) -> list[tuple[int, str]]:
 
 
 def parse_info(info: dict) -> VideoInfo:
-    if info.get("_type") == "playlist":
-        raise EngineError("Das ist eine Playlist. Bitte den Link eines einzelnen Videos nehmen.")
     if info.get("live_status") in ("is_live", "is_upcoming"):
         raise EngineError("Laufende oder geplante Livestreams werden nicht unterstützt.")
     video_id = info.get("id") or ""
@@ -328,6 +359,46 @@ def fetch_info(url: str, runner: Runner) -> VideoInfo:
         raise EngineError("yt-dlp hat keine lesbaren Videodaten geliefert.")
 
 
+@dataclass
+class PlaylistEntry:
+    url: str
+    title: str
+    channel: str = ""
+    duration: int = 0
+
+
+@dataclass
+class Playlist:
+    title: str
+    entries: list[PlaylistEntry]
+    unavailable: int = 0  # private und gelöschte Videos
+
+
+def fetch_playlist(url: str, runner: Runner) -> Playlist:
+    """Liest nur die Liste; die Daten der einzelnen Videos folgen erst bei Bedarf."""
+    output = runner.capture(ytdlp_command("--flat-playlist", "--dump-single-json", "--", url))
+    try:
+        raw = json.loads(output)
+    except json.JSONDecodeError:
+        raise EngineError("yt-dlp hat keine lesbaren Playlist-Daten geliefert.")
+    playlist = Playlist(raw.get("title") or "Playlist", [])
+    for entry in raw.get("entries") or []:
+        title = (entry or {}).get("title") or ""
+        try:
+            video = parse_link((entry or {}).get("url") or "").video
+        except EngineError:
+            video = ""
+        if not video or title in ("[Private video]", "[Deleted video]"):
+            playlist.unavailable += 1
+            continue
+        playlist.entries.append(PlaylistEntry(
+            video, title or video, entry.get("channel") or entry.get("uploader") or "",
+            int(entry.get("duration") or 0)))
+    if not playlist.entries:
+        raise EngineError("Die Playlist enthält keine verfügbaren Videos.")
+    return playlist
+
+
 def original_track(info: VideoInfo) -> SubtitleTrack | None:
     """Untertitel in der Originalsprache, echte vor automatisch erkannten."""
     original = (info.raw.get("language") or "").split("-")[0].lower()
@@ -348,6 +419,18 @@ def default_track(info: VideoInfo) -> SubtitleTrack | None:
     return next(german, None) or original_track(info)
 
 
+Wish = frozenset[tuple[str, str]]  # gewünschte Sprachen als (Sprache, Art)
+
+
+def match_tracks(info: VideoInfo, wish: Wish) -> list[SubtitleTrack]:
+    """Je Wunsch die erste passende Spur, z. B. nur eine von mehreren englischen."""
+    found: dict[tuple[str, str], SubtitleTrack] = {}
+    for track in info.tracks:
+        if (track.language, track.kind) in wish:
+            found.setdefault((track.language, track.kind), track)
+    return list(found.values())
+
+
 # --------------------------------------------------------------------------- Download
 
 
@@ -364,10 +447,11 @@ class Options:
     srt: bool = False
     thumbnail: bool = False
     subfolder: bool = False  # eigener Ordner mit dem Namen des Videos
+    playlist: str = ""  # Name der Playlist, ergibt einen gemeinsamen Ordner
 
     def problem(self) -> str | None:
         """Meldung, falls die Auswahl nicht ausführbar ist."""
-        if not (self.video or self.audio or self.transcript or self.srt or self.thumbnail):
+        if not self.has_content:
             return "Bitte mindestens eine Sache zum Herunterladen auswählen."
         if not self.tracks:
             if self.transcript or self.srt:
@@ -377,6 +461,10 @@ class Options:
         if self.video and self.video_subtitles == SUBS_BURN and len(self.tracks) > 1:
             return "Fest eingebrannt werden kann nur eine Sprache. Bitte genau eine auswählen."
         return None
+
+    @property
+    def has_content(self) -> bool:
+        return bool(self.video or self.audio or self.transcript or self.srt or self.thumbnail)
 
     @property
     def needs_subtitles(self) -> bool:
@@ -393,9 +481,9 @@ class Result:
 _RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?")
 
 
-def safe_filename(title: str) -> str:
+def safe_filename(title: str, limit: int = 120) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", title)
-    name = " ".join(name.split())[:120].strip(" .")
+    name = " ".join(name.split())[:limit].strip(" .")
     if not name:
         return "Video"
     return f"_{name}" if _RESERVED.fullmatch(name) else name
@@ -412,12 +500,15 @@ def _unique(path: Path, suffix: str) -> Path:
 
 class Downloader:
     def __init__(self, info: VideoInfo, options: Options, runner: Runner,
-                 progress: Callable[[str, float | None], None] = lambda text, percent: None):
+                 progress: Callable[[str, float | None], None] = lambda text, percent: None,
+                 translations_blocked: bool = False):
         self.info = info
         self.options = options
         self.runner = runner
         self.progress = progress
         self.result = Result()
+        self.translations_blocked = translations_blocked
+        self.bot_check = False
 
     def run(self) -> Result:
         options = self.options
@@ -460,6 +551,7 @@ class Downloader:
         try:
             return step(*args)
         except EngineError as error:
+            self.bot_check |= isinstance(error, BotCheck)
             self.runner.log(f"{label}: {error}")
             self.result.problems.append(f"{label}: {error}")
             return None
@@ -504,15 +596,17 @@ class Downloader:
         cues = {}
         blocked = []
         for track in self.options.tracks:
-            if track.kind == "translated" and blocked:
+            if track.kind == "translated" and self.translations_blocked:
                 blocked.append(track)  # weitere Anfragen würden die Sperre nur verlängern
                 continue
             try:
                 self.runner.check()
                 cues[track] = self._load_track(track)
             except EngineError as error:
+                self.bot_check |= isinstance(error, BotCheck)
                 self.runner.log(f"Untertitel {track.label}: {error}")
                 if track.kind == "translated" and isinstance(error, RateLimited):
+                    self.translations_blocked = True
                     blocked.append(track)
                 else:
                     self.result.problems.append(f"Untertitel {track.label}: {error}")
@@ -621,13 +715,16 @@ class Downloader:
     # -- Ablegen
 
     def _target(self, suffix: str) -> Path:
-        name = safe_filename(self.info.title)
-        folder = self.options.output_dir
+        # In Unterordnern kürzer: Windows erlaubt für den ganzen Pfad nur 260 Zeichen.
+        folders = []
+        if self.options.playlist:
+            folders.append(safe_filename(self.options.playlist, 60))
         if self.options.subfolder:
-            # Erst hier anlegen, damit nach einem Fehlschlag kein leerer Ordner bleibt.
-            folder /= name
-            folder.mkdir(exist_ok=True)
-        return _unique(folder / name, suffix)
+            folders.append(safe_filename(self.info.title, 60))
+        folder = self.options.output_dir.joinpath(*folders)
+        # Erst hier anlegen, damit nach einem Fehlschlag kein leerer Ordner bleibt.
+        folder.mkdir(parents=True, exist_ok=True)
+        return _unique(folder / safe_filename(self.info.title, 80 if folders else 120), suffix)
 
     def _save(self, source: Path, suffix: str) -> None:
         target = self._target(suffix)
@@ -641,26 +738,86 @@ class Downloader:
         self.result.files.append(target)
 
 
-def download_all(jobs: list[tuple[VideoInfo, Options]], runner: Runner,
-                 progress: Callable[[str, float | None], None] = lambda text, percent: None
+@dataclass
+class Job:
+    """Ein Video der Warteschlange. Ohne `info` werden die Daten erst beim Download geholt,
+    dann bestimmt `wish` die Sprache (leer = automatisch)."""
+
+    url: str
+    title: str
+    options: Options
+    info: VideoInfo | None = None
+    wish: Wish = frozenset()
+
+
+# Kleine Pause zwischen den Videos langer Playlists, damit YouTube nicht sperrt.
+_LONG_QUEUE, _PAUSE_SECONDS = 10, 4
+
+
+def _resolve(job: Job, runner: Runner, progress: Callable[[str, float | None], None],
+             ) -> tuple[VideoInfo, Options, list[str]]:
+    """Ergänzt Videodaten und Sprachen; liefert dazu Hinweise für den Benutzer."""
+    info, options, notes = job.info, job.options, []
+    if info is None:
+        progress("Videodaten holen", None)
+        info = fetch_info(job.url, runner)
+        tracks = match_tracks(info, job.wish)
+        if not tracks and (track := default_track(info)):
+            tracks = [track]
+            if job.wish and options.needs_subtitles:
+                notes.append("Die gewünschte Sprache gibt es hier nicht. "
+                             f"Stattdessen wurde {track.label} verwendet.")
+        options = replace(options, tracks=tracks)
+    if not info.tracks and options.needs_subtitles:
+        if options.transcript or options.srt:
+            notes.append("Dieses Video hat keine Untertitel.")
+        options = replace(options, transcript=False, srt=False, video_subtitles=SUBS_NONE)
+    return info, options, notes
+
+
+def download_all(jobs: list[Job], runner: Runner,
+                 progress: Callable[[str, float | None], None] = lambda text, percent: None,
                  ) -> Result:
     """Lädt mehrere Videos nacheinander; Fehler bei einem halten die übrigen nicht auf.
 
     Bewusst nicht parallel: viele gleichzeitige Anfragen beantwortet YouTube mit Sperren.
     """
     total = Result()
-    for number, (info, options) in enumerate(jobs, 1):
-        prefix, title = "", ""
-        if len(jobs) > 1:
-            prefix, title = f"Video {number} von {len(jobs)} · ", f"{info.title}: "
-        downloader = Downloader(info, options, runner, lambda text, percent, prefix=prefix:
-                                progress(prefix + text, percent))
+    translations_blocked = False
+    for number, job in enumerate(jobs, 1):
+        prefix = f"Video {number} von {len(jobs)} · " if len(jobs) > 1 else ""
+
+        def show(text: str, percent: float | None, prefix: str = prefix) -> None:
+            progress(prefix + text, percent)
+
+        runner.check()
+        if number > 1 and len(jobs) > _LONG_QUEUE:
+            show("Kurze Pause, damit YouTube nicht sperrt", None)
+            runner.pause(_PAUSE_SECONDS)
+        bot_check, problems = False, []
         try:
-            downloader.run()
+            info, options, problems = _resolve(job, runner, show)
+            if options.has_content:
+                downloader = Downloader(info, options, runner, show, translations_blocked)
+                try:
+                    downloader.run()
+                finally:
+                    total.files += downloader.result.files
+                    problems += downloader.result.problems
+                    translations_blocked = downloader.translations_blocked
+                    bot_check = downloader.bot_check
         except EngineError as error:
-            downloader.result.problems.append(str(error))
-        total.files += downloader.result.files
-        total.problems += [title + problem for problem in downloader.result.problems]
+            bot_check = isinstance(error, BotCheck)
+            problems.append(str(error))
+        for problem in problems:
+            text = f"{job.title}: {problem}" if len(jobs) > 1 else problem
+            runner.log(text)
+            total.problems.append(text)
+        if bot_check and number < len(jobs):
+            total.problems.append(
+                f"Die übrigen {len(jobs) - number} Videos wurden nicht mehr versucht, "
+                "weil YouTube gerade sperrt.")
+            break
     return total
 
 

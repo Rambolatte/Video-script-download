@@ -8,7 +8,7 @@ from videoscript.engine import Downloader, Options, Runner
 
 @pytest.mark.youtube
 def test_real_video(tmp_path):
-    info = engine.fetch_info(engine.normalize_url("https://youtu.be/jNQXAC9IVRw"), Runner(print))
+    info = engine.fetch_info(engine.parse_link("https://youtu.be/jNQXAC9IVRw").video, Runner(print))
     assert info.title == "Me at the zoo"
     track = engine.default_track(info)
     assert track

@@ -9,7 +9,7 @@ def self_test(report: Path) -> int:
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QApplication
 
-    from videoscript import engine, ui
+    from videoscript import engine, ui, updater
 
     lines, failed = [], False
     try:
@@ -26,11 +26,24 @@ def self_test(report: Path) -> int:
                 raise RuntimeError(f"{name} ist nicht im Paket, gefunden: {path}")
             output = engine.Runner().capture([path, flag])
             lines.append(f"{name}: {output.splitlines()[0]}")
+        try:
+            lines.append(f"Update-Suche: {updater.check() or 'keine neuere Version'}")
+        except engine.EngineError as error:  # Netzfehler sagen nichts über das Paket aus
+            lines.append(f"Update-Suche: {error}")
     except Exception as error:  # noqa: BLE001 - alles gehört in den Bericht
         lines.append(f"FEHLER: {type(error).__name__}: {error}")
         failed = True
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return int(failed)
+
+
+def mark_as_running() -> object:
+    """Daran erkennt der Installer beim Update, ob die App noch läuft (siehe installer.iss)."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    return ctypes.windll.kernel32.CreateMutexW(None, False, "VideoScriptDownloadRunning")
 
 
 def main() -> int:
@@ -41,10 +54,12 @@ def main() -> int:
 
     from videoscript.ui import MainWindow
 
+    mark_as_running()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     window = MainWindow()
     window.show()
+    window.check_for_update()
     return app.exec()
 
 

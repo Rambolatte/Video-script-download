@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import threading
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QObject, QSettings, QSize, QStandardPaths, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from . import APP_NAME, engine
-from .engine import Cancelled, EngineError, Options, Runner, SubtitleTrack, VideoInfo
+from . import APP_NAME, __version__, engine, updater
+from .engine import (
+    BotCheck, Cancelled, EngineError, Job, Options, PlaylistEntry, Runner, SubtitleTrack,
+    VideoInfo, Wish,
+)
 
 CHECK_ICON = Path(__file__).with_name("assets") / "check.svg"
 
@@ -28,6 +31,8 @@ QGroupBox { font-weight: 600; margin-top: 14px; padding: 12px 8px 8px 8px;
             border: 1px solid palette(mid); border-radius: 8px; }
 QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; }
 QScrollArea#links { border: none; }
+QFrame#banner { background: #1f6f3a; border-radius: 8px; }
+QFrame#banner QLabel { color: white; font-weight: 600; }
 QListWidget#videos { border: 1px solid palette(mid); border-radius: 8px; }
 QPushButton#small { font-size: 13pt; font-weight: 600; padding: 2px 0; }
 QCheckBox { spacing: 8px; }
@@ -45,7 +50,10 @@ QPushButton#primary:hover { background: #a92722; }
 QPushButton#primary:disabled { background: palette(mid); color: palette(dark); }
 """.replace("CHECK_ICON", CHECK_ICON.as_posix())
 
-THUMB_SIZE = QSize(112, 63)
+THUMB_SIZE, SMALL_THUMB_SIZE = QSize(112, 63), QSize(71, 40)
+COMPACT_FROM = 4  # ab so vielen Videos wird die Liste kleiner und lässt sich ausdehnen
+# Zur Auswahl, solange die Videos einer Playlist noch nicht einzeln abgefragt sind.
+COMMON_QUALITIES = {height: f"{height}p" for height in (2160, 1440, 1080, 720, 480, 360)}
 LINK_ROW_HEIGHT = 34
 
 class Task(QObject):
@@ -108,22 +116,59 @@ def _shorten(lines: list[str], limit: int = 12) -> str:
 
 @dataclass
 class Video:
-    """Ein gefundenes Video und die dafür angekreuzten Sprachen."""
+    """Ein Eintrag der Videoliste.
 
-    info: VideoInfo
+    Videos aus Playlists haben zunächst keine `info`; sie wird erst beim Herunterladen
+    oder auf Wunsch geholt. Bis dahin beschreibt `wish` die gewünschten Sprachen.
+    """
+
+    url: str
+    title: str
+    channel: str = ""
+    duration: int = 0
+    playlist: str = ""
+    info: VideoInfo | None = None
     thumbnail: bytes = b""
     selected: list[SubtitleTrack] = field(default_factory=list)
+    wish: Wish = frozenset()
+    included: bool = True
+
+    @classmethod
+    def from_info(cls, info: VideoInfo, url: str = "") -> Video:
+        video = cls(url, info.title)
+        video.set_info(info)
+        return video
+
+    @classmethod
+    def from_entry(cls, entry: PlaylistEntry, playlist: str) -> Video:
+        return cls(entry.url, entry.title, entry.channel, entry.duration, playlist)
+
+    def set_info(self, info: VideoInfo) -> None:
+        self.info = info
+        self.title, self.channel, self.duration = info.title, info.channel, info.duration
+        self.selected = engine.match_tracks(info, self.wish)
+        if not self.selected and (track := engine.default_track(info)):
+            self.selected = [track]
+
+    @property
+    def may_have_subtitles(self) -> bool:
+        return self.info is None or bool(self.info.tracks)
+
+    @property
+    def wish_labels(self) -> list[str]:
+        return sorted(SubtitleTrack(code, kind).label for code, kind in self.wish)
 
     @property
     def summary(self) -> str:
-        info = self.info
-        parts = [info.channel, _duration(info.duration) if info.duration else ""]
-        if info.tracks:
-            languages = ", ".join(track.label for track in self.selected)
-            parts.append(f"Sprache: {languages or 'keine'}")
+        parts = [self.channel, _duration(self.duration) if self.duration else ""]
+        if self.info is None:
+            parts.append(f"Sprache: {', '.join(self.wish_labels) or 'automatisch'}")
+        elif self.info.tracks:
+            labels = [track.label for track in self.selected]
+            parts.append(f"Sprache: {', '.join(labels) or 'keine'}")
         else:
             parts.append("keine Untertitel vorhanden")
-        return f"{info.title}\n{' · '.join(part for part in parts if part)}"
+        return f"{self.title}\n{' · '.join(part for part in parts if part)}"
 
 
 class LinkFields(QScrollArea):
@@ -187,7 +232,7 @@ class MainWindow(QMainWindow):
         self.settings = settings or QSettings(APP_NAME, APP_NAME)
         self.videos: list[Video] = []
         self.task: Task | None = None
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
         self.setStyleSheet(STYLE)
         self.resize(900, 780)
         self._build()
@@ -210,10 +255,33 @@ class MainWindow(QMainWindow):
         url_row.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignTop)
         url_row.addWidget(self.analyze_button, 0, Qt.AlignmentFlag.AlignTop)
 
+        self.available_update: updater.Update | None = None
+        self.banner = QFrame(objectName="banner")
+        self.banner.hide()
+        self.banner_text = QLabel()
+        self.install_button = QPushButton("Jetzt aktualisieren")
+        self.install_button.clicked.connect(self.install_update)
+        later_button = QPushButton("Später")
+        later_button.clicked.connect(self.banner.hide)
+        banner_layout = QHBoxLayout(self.banner)
+        banner_layout.addWidget(self.banner_text, 1)
+        banner_layout.addWidget(later_button)
+        banner_layout.addWidget(self.install_button)
+
         self.video_list = QListWidget(objectName="videos")
-        self.video_list.setIconSize(THUMB_SIZE)
         self.video_list.setSpacing(3)
         self.video_list.currentRowChanged.connect(self._show_languages)
+        self.video_list.itemChanged.connect(self._videos_changed)
+        self.video_count = QLabel()
+        all_button, none_button = QPushButton("Alle"), QPushButton("Keine")
+        all_button.clicked.connect(lambda: self._include_all(True))
+        none_button.clicked.connect(lambda: self._include_all(False))
+        self.count_row = QWidget()
+        count_layout = QHBoxLayout(self.count_row)
+        count_layout.setContentsMargins(0, 0, 0, 0)
+        count_layout.addWidget(self.video_count, 1)
+        count_layout.addWidget(all_button)
+        count_layout.addWidget(none_button)
 
         self.folder = QLineEdit(readOnly=True)
         self.folder_button = QPushButton("Ändern …")
@@ -260,7 +328,10 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central)
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(12)
+        self.main_layout = layout
+        layout.addWidget(self.banner)
         layout.addLayout(url_row)
+        layout.addWidget(self.count_row)
         layout.addWidget(self.video_list)
         layout.addLayout(columns, 1)
         layout.addLayout(folder_row)
@@ -310,17 +381,22 @@ class MainWindow(QMainWindow):
         self.filter = QLineEdit(placeholderText="Sprache suchen …", clearButtonEnabled=True)
         self.filter.textChanged.connect(self._apply_filter)
         self.languages = QListWidget()
+        self.languages.setMinimumHeight(60)
         self.languages.itemChanged.connect(self._languages_changed)
         self.language_hint = QLabel(wordWrap=True)
         self.language_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.language_hint.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.language_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.apply_button = QPushButton("Sprachwahl für alle Videos übernehmen")
         self.apply_button.clicked.connect(self.apply_languages_to_all)
+        self.load_button = QPushButton("Sprachen dieses Videos laden")
+        self.load_button.clicked.connect(self.load_languages)
         group = QGroupBox("Sprache für Transkript und Untertitel")
         layout = QVBoxLayout(group)
         layout.addWidget(self.language_hint)
         layout.addWidget(self.filter)
         layout.addWidget(self.languages, 1)
+        layout.addWidget(self.load_button)
         layout.addWidget(self.apply_button)
         return group
 
@@ -354,13 +430,24 @@ class MainWindow(QMainWindow):
 
     def _refresh(self) -> None:
         busy, loaded = self.task is not None, bool(self.videos)
-        has_subtitles = any(video.info.tracks for video in self.videos)
+        many, compact = len(self.videos) > 1, len(self.videos) >= COMPACT_FROM
+        has_subtitles = self._subtitles_possible()
         for widget in (self.links, self.add_button, self.analyze_button, self.update_button,
                        self.folder_button, self.subfolder):
             widget.setEnabled(not busy)
+        self.install_button.setEnabled(not busy)
+        self.count_row.setVisible(many)
+        self.count_row.setEnabled(not busy)
         self.video_list.setVisible(loaded)
-        self.video_list.setFixedHeight(min(len(self.videos), 2) * (THUMB_SIZE.height() + 12) + 8)
-        self.apply_button.setVisible(len(self.videos) > 1)
+        self.video_list.setEnabled(not busy)
+        if compact:
+            self.video_list.setMinimumHeight(3 * (SMALL_THUMB_SIZE.height() + 12) + 8)
+            self.video_list.setMaximumHeight(16777215)
+        else:
+            self.video_list.setFixedHeight(
+                min(len(self.videos), 2) * (THUMB_SIZE.height() + 12) + 8)
+        self.main_layout.setStretchFactor(self.video_list, 1 if compact else 0)
+        self.apply_button.setVisible(many)
         self.content_box.setEnabled(loaded and not busy)
         self.language_box.setEnabled(loaded and not busy and has_subtitles)
         self.download_button.setEnabled(loaded and not busy)
@@ -372,6 +459,9 @@ class MainWindow(QMainWindow):
         self.transcript.setEnabled(has_subtitles)
         self.srt.setEnabled(has_subtitles)
         self.timestamps.setEnabled(self.transcript.isChecked() and has_subtitles)
+
+    def _subtitles_possible(self) -> bool:
+        return any(video.may_have_subtitles for video in self.videos)
 
     def _start(self, text: str, work: Callable[[Task], object],
                done: Callable[[object], None]) -> None:
@@ -414,67 +504,144 @@ class MainWindow(QMainWindow):
         if not links:
             self.status.setText("Bitte zuerst einen YouTube-Link einfügen.")
             return
-        urls = []
-        for link in links:
+        parsed = []
+        for text in links:
             try:
-                url = engine.normalize_url(link)
+                parsed.append(engine.parse_link(text))
             except EngineError as error:
-                self.status.setText(f"{link}: {error}")
+                self.status.setText(f"{text}: {error}")
                 return
-            if url not in urls:
-                urls.append(url)
-
-        def work(task: Task) -> tuple[list[Video], list[str]]:
-            videos, problems = [], []
-            for number, url in enumerate(urls, 1):
-                if len(urls) > 1:
-                    task.progress.emit(f"Video {number} von {len(urls)} wird gesucht …", None)
-                try:
-                    info = engine.fetch_info(url, task.runner)
-                except EngineError as error:
-                    if len(urls) == 1:
-                        raise
-                    problems.append(f"{url}: {error}")
-                else:
-                    videos.append(Video(info, _load_thumbnail(info.thumbnail)))
-            if not videos:
-                raise EngineError(_shorten(problems))
-            return videos, problems
+        if any(link.video and link.playlist for link in parsed):
+            whole = self._ask_for_playlist()
+            if whole is None:
+                return
+            parsed = [replace(link, **({"video": ""} if whole else {"playlist": ""}))
+                      if link.video and link.playlist else link for link in parsed]
+        parsed = list(dict.fromkeys(parsed))
 
         self.videos = []
-        self._start("Video wird gesucht …", work, lambda result: self.show_videos(*result))
+        self._start("Video wird gesucht …", lambda task: self._find_videos(task, parsed),
+                    lambda result: self.show_videos(*result))
+
+    def _ask_for_playlist(self) -> bool | None:
+        """Der Link zeigt auf ein Video innerhalb einer Playlist. None = abgebrochen."""
+        box = QMessageBox(QMessageBox.Icon.Question, APP_NAME,
+                          "Dieser Link gehört zu einer Playlist. Was möchtest du laden?",
+                          parent=self)
+        whole = box.addButton("Ganze Playlist", QMessageBox.ButtonRole.AcceptRole)
+        single = box.addButton("Nur dieses Video", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Abbrechen", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return {whole: True, single: False}.get(box.clickedButton())
+
+    @staticmethod
+    def _find_videos(task: Task, links: list[engine.Link]) -> tuple[list[Video], list[str]]:
+        """Läuft im Hintergrund-Thread."""
+        videos: dict[str, Video] = {}
+        problems = []
+
+        def load_info(video: Video) -> None:
+            video.set_info(engine.fetch_info(video.url, task.runner))
+            video.thumbnail = _load_thumbnail(video.info.thumbnail)
+
+        for number, link in enumerate(links, 1):
+            if len(links) > 1:
+                task.progress.emit(f"Link {number} von {len(links)} wird geprüft …", None)
+            try:
+                if link.playlist:
+                    task.progress.emit("Playlist wird gelesen …", None)
+                    playlist = engine.fetch_playlist(link.playlist, task.runner)
+                    for entry in playlist.entries:
+                        videos.setdefault(entry.url, Video.from_entry(entry, playlist.title))
+                    if playlist.unavailable:
+                        problems.append(f"{playlist.title}: {playlist.unavailable} Video(s) sind "
+                                        "privat oder gelöscht und fehlen in der Liste.")
+                elif link.video not in videos:
+                    video = Video(link.video, link.video)
+                    load_info(video)
+                    videos[link.video] = video
+            except EngineError as error:
+                if len(links) == 1:
+                    raise
+                problems.append(f"{link.playlist or link.video}: {error}")
+                if isinstance(error, BotCheck):
+                    break
+        if not videos:
+            raise EngineError(_shorten(problems))
+        # Das erste Video ist gleich markiert, seine Sprachen sollen schon da sein.
+        first = next(iter(videos.values()))
+        if first.info is None:
+            task.progress.emit("Sprachen des ersten Videos werden geladen …", None)
+            try:
+                load_info(first)
+            except EngineError as error:
+                task.log.emit(f"{first.title}: {error}")
+        return list(videos.values()), problems
 
     def show_videos(self, videos: list[Video], problems: list[str] | None = None) -> None:
         self.videos = videos
-        for video in videos:
-            track = engine.default_track(video.info)
-            video.selected = [track] if track else []
 
         self.quality.clear()
         self.quality.addItem("Beste Qualität", None)
         # Hat ein Video die gewählte Auflösung nicht, nimmt yt-dlp dort die nächstkleinere.
-        qualities = {res: label for video in videos for res, label in video.info.qualities}
+        qualities = {res: label for video in videos if video.info
+                     for res, label in video.info.qualities}
+        if any(video.info is None for video in videos):
+            qualities = COMMON_QUALITIES | qualities
         for resolution, label in sorted(qualities.items(), reverse=True):
             self.quality.addItem(label, resolution)
 
+        compact = len(videos) >= COMPACT_FROM
+        self._thumb_size = SMALL_THUMB_SIZE if compact else THUMB_SIZE
+        self.video_list.blockSignals(True)
         self.video_list.clear()
+        self.video_list.setIconSize(self._thumb_size)
         for video in videos:
-            pixmap = QPixmap()
-            pixmap.loadFromData(video.thumbnail)
-            item = QListWidgetItem(video.summary)
-            item.setToolTip(video.info.title)
-            if not pixmap.isNull():
-                icon = QIcon(pixmap)
-                icon.addPixmap(pixmap, QIcon.Mode.Selected)  # sonst wird das Bild eingefärbt
-                item.setIcon(icon)
-            item.setSizeHint(QSize(0, THUMB_SIZE.height() + 6))
+            item = QListWidgetItem()
+            item.setSizeHint(QSize(0, self._thumb_size.height() + 6))
+            if len(videos) > 1:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
             self.video_list.addItem(item)
+        self.video_list.blockSignals(False)
+        self._update_summaries()
+        for row in range(len(videos)):
+            self._update_icon(row)
         self.video_list.setCurrentRow(0)
         self.status.setText("Auswahl treffen und „Herunterladen“ klicken.")
         self._refresh()
         if problems:
             QMessageBox.warning(self, APP_NAME,
-                                f"Diese Links konnten nicht geladen werden:\n{_shorten(problems)}")
+                                f"Nicht alles wurde gefunden:\n{_shorten(problems)}")
+
+    def _update_icon(self, row: int) -> None:
+        pixmap = QPixmap()
+        pixmap.loadFromData(self.videos[row].thumbnail)
+        if pixmap.isNull():
+            pixmap = QPixmap(self._thumb_size)
+            pixmap.fill(QColor(128, 128, 128, 60))
+        icon = QIcon(pixmap)
+        icon.addPixmap(pixmap, QIcon.Mode.Selected)  # sonst wird das Bild eingefärbt
+        self.video_list.item(row).setIcon(icon)
+
+    def _videos_changed(self) -> None:
+        if len(self.videos) > 1:
+            for row, video in enumerate(self.videos):
+                video.included = (
+                    self.video_list.item(row).checkState() == Qt.CheckState.Checked)
+        self._update_count()
+
+    def _include_all(self, included: bool) -> None:
+        self.video_list.blockSignals(True)
+        for row in range(len(self.videos)):
+            self.video_list.item(row).setCheckState(
+                Qt.CheckState.Checked if included else Qt.CheckState.Unchecked)
+        self.video_list.blockSignals(False)
+        self._videos_changed()
+
+    def _update_count(self) -> None:
+        count = sum(video.included for video in self.videos)
+        self.video_count.setText(f"{count} von {len(self.videos)} Videos ausgewählt")
 
     # -- Sprachen
 
@@ -488,7 +655,7 @@ class MainWindow(QMainWindow):
         self.filter.clear()
         self.languages.blockSignals(True)
         self.languages.clear()
-        for track in video.info.tracks if video else []:
+        for track in video.info.tracks if video and video.info else []:
             item = QListWidgetItem(track.label)
             if track.kind == "translated":
                 item.setText(f"{track.label} (oft blockiert)")
@@ -502,12 +669,41 @@ class MainWindow(QMainWindow):
             self.languages.addItem(item)
         self.languages.blockSignals(False)
         hint = ""
-        if video and not video.info.tracks:
+        if video and video.info is None:
+            fallback = "deutsche Untertitel, falls vorhanden, sonst die Originalsprache."
+            hint = f"Für: {video.title}\n" + (
+                f"Übernommen: {', '.join(video.wish_labels)}. Fehlt das hier: {fallback}"
+                if video.wish else f"Automatisch: {fallback}")
+        elif video and not video.info.tracks:
             hint = "Dieses Video hat keine Untertitel."
         elif video and len(self.videos) > 1:
-            hint = f"Für: {video.info.title}"
+            hint = f"Für: {video.title}"
         self.language_hint.setText(hint)
         self.language_hint.setVisible(bool(hint))
+        missing = bool(video) and video.info is None
+        self.load_button.setVisible(missing)
+        self.languages.setVisible(not missing)
+        self.filter.setVisible(not missing)
+        self.apply_button.setEnabled(not missing)
+
+    def load_languages(self) -> None:
+        video = self._current()
+        if self.task or not video or video.info:
+            return
+        row = self.video_list.currentRow()
+
+        def work(task: Task) -> tuple[VideoInfo, bytes]:
+            info = engine.fetch_info(video.url, task.runner)
+            return info, _load_thumbnail(info.thumbnail)
+
+        def done(result: tuple[VideoInfo, bytes]) -> None:
+            info, video.thumbnail = result
+            video.set_info(info)
+            self._update_icon(row)
+            self._update_summaries()
+            self._show_languages()
+
+        self._start("Sprachen werden geladen …", work, done)
 
     def _items(self) -> list[QListWidgetItem]:
         return [self.languages.item(row) for row in range(self.languages.count())]
@@ -519,23 +715,31 @@ class MainWindow(QMainWindow):
             self._update_summaries()
 
     def _update_summaries(self) -> None:
+        self.video_list.blockSignals(True)
         for row, video in enumerate(self.videos):
             self.video_list.item(row).setText(video.summary)
+            self.video_list.item(row).setToolTip(video.title)
+        self.video_list.blockSignals(False)
+        self._update_count()
 
     def apply_languages_to_all(self) -> None:
         current = self._current()
-        if not current:
+        if not current or not current.info:
             return
-        wanted = {(track.language, track.kind) for track in current.selected}
+        wish = frozenset((track.language, track.kind) for track in current.selected)
+        if not wish:
+            self.status.setText("Bitte zuerst eine Sprache ankreuzen.")
+            return
         missing = []
         for video in self.videos:
             if video is current:
                 continue
-            matches = [t for t in video.info.tracks if (t.language, t.kind) in wanted]
-            if matches or not wanted:
+            if video.info is None:
+                video.wish = wish  # wird beim Herunterladen berücksichtigt
+            elif matches := engine.match_tracks(video.info, wish):
                 video.selected = matches
             else:
-                missing.append(video.info.title)
+                missing.append(video.title)
         self._update_summaries()
         self.status.setText(
             f"Diese Sprache gibt es dort nicht, Auswahl bleibt: {', '.join(missing)}"
@@ -548,49 +752,55 @@ class MainWindow(QMainWindow):
     # -- Herunterladen
 
     def options(self, video: Video) -> Options:
-        # Ohne Untertitel zählen die zugehörigen Häkchen für dieses Video nicht.
-        has_subtitles = bool(video.info.tracks)
+        # Hat kein Video Untertitel, sind diese Felder gesperrt und ihre Häkchen zählen nicht.
+        possible = self._subtitles_possible()
         return Options(
             output_dir=Path(self.folder.text()),
             subfolder=self.subfolder.isChecked(),
+            playlist=video.playlist,
             tracks=video.selected,
             video=self.video.isChecked(),
             quality=self.quality.currentData(),
-            video_subtitles=(self.video_subs.currentData() if has_subtitles
-                             else engine.SUBS_NONE),
+            video_subtitles=self.video_subs.currentData() if possible else engine.SUBS_NONE,
             audio=self.audio_format.currentData() if self.audio.isChecked() else None,
-            transcript=self.transcript.isChecked() and has_subtitles,
+            transcript=self.transcript.isChecked() and possible,
             timestamps=self.timestamps.isChecked(),
-            srt=self.srt.isChecked() and has_subtitles,
+            srt=self.srt.isChecked() and possible,
             thumbnail=self.thumbnail.isChecked(),
         )
+
+    @staticmethod
+    def _problem(video: Video, options: Options) -> str | None:
+        if video.info is None and options.has_content:
+            # Die Spuren stehen noch nicht fest, prüfbar ist nur der Wunsch.
+            if not video.wish:
+                return None
+            options = replace(options, tracks=[SubtitleTrack(*wish) for wish in video.wish])
+        elif video.info and not video.info.tracks and options.has_content:
+            return None
+        return options.problem()
 
     def download(self) -> None:
         if self.task or not self.videos:
             return
-        wants_text = self.transcript.isChecked() or self.srt.isChecked()
-        jobs, skipped = [], []
+        jobs = []
         for row, video in enumerate(self.videos):
+            if not video.included:
+                continue
             options = self.options(video)
-            if len(self.videos) > 1 and wants_text and not video.info.tracks:
-                skipped.append(f"{video.info.title}: Dieses Video hat keine Untertitel.")
-                if not (options.video or options.audio or options.thumbnail):
-                    continue
-            if problem := options.problem():
-                if len(self.videos) > 1 and not video.selected:
+            if problem := self._problem(video, options):
+                if len(self.videos) > 1 and options.has_content:
                     self.video_list.setCurrentRow(row)
-                    problem = f"{video.info.title}:\n{problem}"
+                    problem = f"{video.title}:\n{problem}"
                 QMessageBox.information(self, APP_NAME, problem)
                 return
-            jobs.append((video.info, options))
+            jobs.append(Job(video.url, video.title, options, video.info, video.wish))
+        if not jobs:
+            QMessageBox.information(self, APP_NAME, "Bitte mindestens ein Video ankreuzen.")
+            return
         self._store()
-
-        def work(task: Task) -> engine.Result:
-            result = engine.download_all(jobs, task.runner, task.progress.emit)
-            result.problems = skipped + result.problems
-            return result
-
-        self._start("Download startet …", work, self._show_result)
+        self._start("Download startet …", lambda task: engine.download_all(
+            jobs, task.runner, task.progress.emit), self._show_result)
 
     def _show_result(self, result: engine.Result) -> None:
         files = _shorten([path.name for path in result.files])
@@ -612,6 +822,43 @@ class MainWindow(QMainWindow):
         if not self.task:
             self._start("yt-dlp wird aktualisiert …",
                         lambda task: engine.update_ytdlp(task.runner), self.status.setText)
+
+    # -- Neue Version der App
+
+    def check_for_update(self) -> None:
+        """Sucht im Hintergrund; ohne Internet passiert einfach nichts."""
+        if not updater.supported():
+            return
+
+        def work(task: Task) -> updater.Update | None:
+            updater.clean_up()
+            return updater.check()
+
+        self._update_task = Task(self, work)
+        self._update_task.done.connect(self.offer_update)
+        self._update_task.failed.connect(self.log.appendPlainText)
+        self._update_task.start()
+
+    def offer_update(self, update: updater.Update | None) -> None:
+        self.available_update = update
+        if update:
+            self.banner_text.setText(
+                f"Version {update.version} ist verfügbar (installiert ist {__version__}).")
+            self.banner.show()
+
+    def install_update(self) -> None:
+        update = self.available_update
+        if not self.task and update:
+            self._start("Update wird geladen …", lambda task: updater.download(
+                update, task.runner, task.progress.emit), self._run_installer)
+
+    def _run_installer(self, installer: Path) -> None:
+        try:
+            updater.launch(installer)
+        except EngineError as error:
+            QMessageBox.warning(self, APP_NAME, str(error))
+        else:
+            self.close()
 
     def choose_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Zielordner wählen", self.folder.text())

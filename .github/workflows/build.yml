@@ -49,6 +49,9 @@ jobs:
       - name: App und Installer bauen
         shell: pwsh
         run: packaging\build.ps1
+      - name: Installation und Update ausprobieren
+        shell: pwsh
+        run: packaging\test_installer.ps1
       - uses: actions/upload-artifact@v5
         with:
           name: VideoScriptDownload-Setup
@@ -77,3 +80,8 @@ jobs:
             --target "$GITHUB_SHA" --latest \
             --title "Video Script Download $version (Build ${{ github.run_number }})" \
             --notes "VideoScriptDownload-Setup.exe herunterladen und starten."
+      - name: Download-Link der README prüfen
+        run: |
+          url=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/VideoScriptDownload-Setup.exe
+          curl -fsSL --retry 5 --retry-all-errors -o heruntergeladen.exe "$url"
+          cmp heruntergeladen.exe VideoScriptDownload-Setup.exe
