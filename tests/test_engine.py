@@ -333,7 +333,7 @@ def translate_german(raw, tmp_path, monkeypatch, answer):
     monkeypatch.setattr(engine, "_TIMEDTEXT", url.partition("?")[0])
     requested = []
 
-    def get(address):
+    def get(address, headers):
         requested.append(address)
         if isinstance(answer, Exception):
             raise answer
@@ -374,3 +374,4 @@ def test_http3_uses_its_own_certificates(monkeypatch):
     monkeypatch.setattr(requests, "get", lambda url, **options: calls.append(options) or Response)
     assert engine.http3_get("https://example.com") == (200, "ok")
     assert calls[0]["verify"] == certifi.where() and calls[0]["http_version"] == "v3only"
+    assert "impersonate" not in calls[0]

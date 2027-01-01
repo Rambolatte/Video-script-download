@@ -513,14 +513,16 @@ _RETRY_SECONDS = 4
 _TIMEDTEXT = "https://www.youtube.com/api/timedtext?"
 
 
-def http3_get(url: str) -> tuple[int, str]:
+def http3_get(url: str, headers: dict[str, str] | None = None) -> tuple[int, str]:
     """Ruft eine Adresse über HTTP/3 ab, wie es ein normaler Browser bei YouTube tut."""
     import certifi  # erst hier, die Importe sind langsam
     from curl_cffi import requests
 
     # Ohne `verify` nähme curl_cffi eine cert.pem, die andere Programme unter Windows
     # hinterlassen haben; fehlen darin neuere Zertifikate, scheitert die Verbindung.
-    response = requests.get(url, http_version="v3only", impersonate="chrome", timeout=20,
+    # Bewusst ohne `impersonate="chrome"`: Google schickt dann andere Zertifikate, deren
+    # Prüfung in curl_cffi 0.18 über HTTP/3 scheitert.
+    response = requests.get(url, headers=headers, http_version="v3only", timeout=20,
                             verify=certifi.where())
     return response.status_code, response.text
 
@@ -685,7 +687,7 @@ class Downloader:
             return None
         self.progress(f"Untertitel laden: {track.name}", None)
         try:
-            status, text = http3_get(url)
+            status, text = http3_get(url, self.info.raw.get("http_headers"))
         except OSError as error:  # z. B. wenn das Netzwerk kein UDP erlaubt
             self.runner.log(f"HTTP/3 nicht möglich: {error}")
             return None
