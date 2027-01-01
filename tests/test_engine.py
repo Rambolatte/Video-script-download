@@ -361,3 +361,16 @@ def test_translation_falls_back_without_http3(served_info, tmp_path, monkeypatch
     result, _ = translate_german(served_info, tmp_path, monkeypatch, answer)
     assert [path.name.partition(".")[2] for path in result.files] == ["en-GB.txt"]
     assert "Stattdessen" in result.problems[0]
+
+
+def test_http3_uses_its_own_certificates(monkeypatch):
+    import certifi
+    from curl_cffi import requests
+
+    class Response:
+        status_code, text = 200, "ok"
+
+    calls = []
+    monkeypatch.setattr(requests, "get", lambda url, **options: calls.append(options) or Response)
+    assert engine.http3_get("https://example.com") == (200, "ok")
+    assert calls[0]["verify"] == certifi.where() and calls[0]["http_version"] == "v3only"

@@ -26,11 +26,14 @@ def self_test(report: Path) -> int:
                 raise RuntimeError(f"{name} ist nicht im Paket, gefunden: {path}")
             output = engine.Runner().capture([path, flag])
             lines.append(f"{name}: {output.splitlines()[0]}")
-        import curl_cffi  # noqa: F401 - muss im Paket sein, auch wenn das Netz fehlt
+        # Schon der Import prüft, ob die Bibliothek im Paket ist, auch wenn das Netz fehlt.
+        from curl_cffi.requests.exceptions import CertificateVerifyError
 
         try:
             status, _ = engine.http3_get("https://www.youtube.com/generate_204")
             lines.append(f"HTTP/3: Status {status}")
+        except CertificateVerifyError:
+            raise
         except OSError as error:
             lines.append(f"HTTP/3: {error}")
         try:

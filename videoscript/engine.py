@@ -515,9 +515,13 @@ _TIMEDTEXT = "https://www.youtube.com/api/timedtext?"
 
 def http3_get(url: str) -> tuple[int, str]:
     """Ruft eine Adresse über HTTP/3 ab, wie es ein normaler Browser bei YouTube tut."""
-    from curl_cffi import requests  # erst hier, der Import ist langsam
+    import certifi  # erst hier, die Importe sind langsam
+    from curl_cffi import requests
 
-    response = requests.get(url, http_version="v3only", impersonate="chrome", timeout=20)
+    # Ohne `verify` nähme curl_cffi eine cert.pem, die andere Programme unter Windows
+    # hinterlassen haben; fehlen darin neuere Zertifikate, scheitert die Verbindung.
+    response = requests.get(url, http_version="v3only", impersonate="chrome", timeout=20,
+                            verify=certifi.where())
     return response.status_code, response.text
 
 
