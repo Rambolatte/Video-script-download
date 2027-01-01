@@ -85,3 +85,14 @@ jobs:
           url=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/VideoScriptDownload-Setup.exe
           curl -fsSL --retry 5 --retry-all-errors -o heruntergeladen.exe "$url"
           cmp heruntergeladen.exe VideoScriptDownload-Setup.exe
+
+  diagnose:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install curl_cffi==0.18.0 certifi cryptography
+      - run: python -X utf8 packaging/diagnose_http3.py
