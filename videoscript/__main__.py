@@ -26,6 +26,13 @@ def self_test(report: Path) -> int:
                 raise RuntimeError(f"{name} ist nicht im Paket, gefunden: {path}")
             output = engine.Runner().capture([path, flag])
             lines.append(f"{name}: {output.splitlines()[0]}")
+        import curl_cffi  # noqa: F401 - muss im Paket sein, auch wenn das Netz fehlt
+
+        try:
+            status, _ = engine.http3_get("https://www.youtube.com/generate_204")
+            lines.append(f"HTTP/3: Status {status}")
+        except OSError as error:
+            lines.append(f"HTTP/3: {error}")
         try:
             lines.append(f"Update-Suche: {updater.check() or 'keine neuere Version'}")
         except engine.EngineError as error:  # Netzfehler sagen nichts über das Paket aus

@@ -270,7 +270,7 @@ class SubtitleTrack:
     @property
     def region(self) -> str:
         rest = self.code.removesuffix("-orig").partition("-")[2]
-        return rest if re.fullmatch(r"[A-Z]{2}|[A-Z][a-z]{3}", rest) else ""
+        return rest if re.fullmatch(r"[A-Z]{2}|[A-Z][a-z]{3}|\d{3}", rest) else ""
 
     @property
     def name(self) -> str:
@@ -291,8 +291,8 @@ class SubtitleTrack:
 
     @property
     def file_tag(self) -> str:
-        """Kennung im Dateinamen, eindeutig je Spur."""
-        code = self.code.removesuffix("-orig")
+        """Kennung im Dateinamen, ohne die Zufallskennung, die YouTube manchmal anhängt."""
+        code = f"{self.language}-{self.region}" if self.region else self.language
         return code if self.kind == "manual" else f"{code}.auto"
 
 
@@ -510,6 +510,17 @@ def _unique(path: Path, suffix: str) -> Path:
 _RETRY_SECONDS = 4
 
 
+_TIMEDTEXT = "https://www.youtube.com/api/timedtext?"
+
+
+def http3_get(url: str) -> tuple[int, str]:
+    """Ruft eine Adresse über HTTP/3 ab, wie es ein normaler Browser bei YouTube tut."""
+    from curl_cffi import requests  # erst hier, der Import ist langsam
+
+    response = requests.get(url, http_version="v3only", impersonate="chrome", timeout=20)
+    return response.status_code, response.text
+
+
 class Downloader:
     def __init__(self, info: VideoInfo, options: Options, runner: Runner,
                  progress: Callable[[str, float | None], None] = lambda text, percent: None,
@@ -657,7 +668,40 @@ class Downloader:
             self.result.problems.append(message)
         return cues
 
+    def _load_translation(self, track: SubtitleTrack) -> list[subtitles.Cue] | None:
+        """Holt eine maschinelle Übersetzung über HTTP/3.
+
+        Über ältere Protokolle, die yt-dlp benutzt, antwortet YouTube hier meist mit 429
+        (Berichte vom Dezember 2026 in https://github.com/yt-dlp/yt-dlp/issues/13831).
+        None = ging nicht, dann ist yt-dlp an der Reihe.
+        """
+        formats = (self.info.raw.get("automatic_captions") or {}).get(track.code) or []
+        url = next((fmt.get("url") or "" for fmt in formats if fmt.get("ext") == "json3"), "")
+        if not url.startswith(_TIMEDTEXT):
+            return None
+        self.progress(f"Untertitel laden: {track.name}", None)
+        try:
+            status, text = http3_get(url)
+        except OSError as error:  # z. B. wenn das Netzwerk kein UDP erlaubt
+            self.runner.log(f"HTTP/3 nicht möglich: {error}")
+            return None
+        self.runner.check()
+        self.runner.log(f"Untertitel {track.label} über HTTP/3: Status {status}, "
+                        f"{len(text)} Zeichen")
+        if status == 429:
+            raise RateLimited(explain_error("HTTP Error 429"))
+        if status != 200:
+            return None
+        path = self.tmp / "translated.json3"
+        path.write_text(text, encoding="utf-8")
+        try:
+            return subtitles.load(path, automatic=True) or None
+        except ValueError:
+            return None
+
     def _load_track(self, track: SubtitleTrack) -> list[subtitles.Cue]:
+        if track.kind == "translated" and (cues := self._load_translation(track)):
+            return cues
         automatic = track.kind != "manual"
         stem = "sub-auto" if automatic else "sub"
         self._ytdlp(

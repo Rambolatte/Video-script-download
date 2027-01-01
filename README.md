@@ -18,7 +18,7 @@ Datei herunterladen und starten. Falls Windows warnt (die App ist nicht signiert
 
 Gibt es eine neue Version, zeigt die App das beim Start an und aktualisiert sich auf Knopfdruck.
 
-Maschinell übersetzte Untertitel blockiert YouTube oft (Fehler 429). Die App nimmt dann die
+Maschinell übersetzte Untertitel blockiert YouTube manchmal (Fehler 429). Die App nimmt dann die
 Originalsprache.
 
 Downloads gehen nicht mehr? In der App auf **yt-dlp aktualisieren** klicken.

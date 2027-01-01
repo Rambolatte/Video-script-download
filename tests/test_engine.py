@@ -316,3 +316,48 @@ def test_forbidden_media_gives_up(served_info, tmp_path, monkeypatch):
     assert [text for text in steps if "Versuch" in text] == [
         "YouTube hat abgelehnt, Versuch 2 von 3 folgt",
         "YouTube hat abgelehnt, Versuch 3 von 3 folgt"]
+
+
+@pytest.mark.parametrize("code, kind, tag", [
+    ("tr-KZrcWfPZoKc", "manual", "tr"), ("pt-BR", "manual", "pt-BR"), ("es-419", "manual", "es-419"),
+    ("zh-Hans", "translated", "zh-Hans.auto"), ("en-orig", "auto", "en.auto"),
+])
+def test_file_tag(code, kind, tag):
+    assert SubtitleTrack(code, kind).file_tag == tag
+
+
+def translate_german(raw, tmp_path, monkeypatch, answer):
+    """Lädt die deutsche Übersetzung mit einer vorgegebenen Antwort über HTTP/3."""
+    limit_translations(raw)
+    url = raw["automatic_captions"]["de"][0]["url"]
+    monkeypatch.setattr(engine, "_TIMEDTEXT", url.partition("?")[0])
+    requested = []
+
+    def get(address):
+        requested.append(address)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(engine, "http3_get", get)
+    result, log = download(raw, tmp_path, transcript=True,
+                           tracks=[SubtitleTrack("de", "translated")])
+    assert requested == [url]
+    return result, log
+
+
+def test_translation_over_http3(served_info, tmp_path, monkeypatch):
+    text = json.dumps({"events": [{"tStartMs": 0, "dDurationMs": 9, "segs": [{"utf8": "Hallo"}]}]})
+    result, log = translate_german(served_info, tmp_path, monkeypatch, (200, text))
+    assert result.problems == [], log
+    assert result.files[0].name.endswith(".de.auto.txt")
+    assert result.files[0].read_text(encoding="utf-8-sig") == "Hallo\n"
+
+
+@pytest.mark.parametrize("answer", [(429, ""), (403, ""), (200, ""), (200, "<html>"),
+                                    OSError("kein UDP")])
+def test_translation_falls_back_without_http3(served_info, tmp_path, monkeypatch, answer):
+    # Danach versucht es yt-dlp (außer bei 429) und zuletzt hilft die Originalsprache.
+    result, _ = translate_german(served_info, tmp_path, monkeypatch, answer)
+    assert [path.name.partition(".")[2] for path in result.files] == ["en-GB.txt"]
+    assert "Stattdessen" in result.problems[0]
